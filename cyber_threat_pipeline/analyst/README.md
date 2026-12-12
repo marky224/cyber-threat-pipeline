@@ -66,9 +66,11 @@ Claude Haiku counts the explanation's supported claims; that count is reported
 and never decides a pass. The bar is 80% of the questions.
 
 Each call is priced from `prices.py`, a dated table (read 2026-11-21, USD per
-1M tokens). A call whose model has no row, whose usage is missing or doesn't
-add up, or whose prompt is above its row's tier is "unpriced", and its run's
-dollars read "incomplete", never a guess.
+1M tokens). A reply that names a listed model plus a dated suffix, such as
+`claude-haiku-4-5-20251001`, takes that model's row. A call whose model has no
+row, whose usage is missing or doesn't add up, or whose prompt is above its
+row's tier is "unpriced", and its run's dollars read "incomplete", never a
+guess.
 
 Reports go to `analyst-evals/` (gitignored, since they hold live mart values):
 `<UTC stamp>-<provider>.json` and `.md` per run, and `compare.md`, the latest

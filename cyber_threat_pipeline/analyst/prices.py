@@ -7,9 +7,15 @@ billed output x the output price. Input counts every prompt token, cached ones
 included, and billed output includes reasoning tokens when the provider reports
 them apart (``Completion``'s fields mean the same for every provider).
 
+A reply's model is looked up as written first. A listed model plus a dated
+suffix (``claude-haiku-4-5-20251001``, the id Anthropic's replies name for a
+``claude-haiku-4-5`` request) takes that model's row when it has no row of its
+own.
+
 A call is ``Unpriced``, never priced at a guess, when:
 
-- its reply's model has no row here (a dated or renamed model id included);
+- its reply's model has no row here, as written or without a dated suffix (a
+  renamed model id included);
 - its usage wasn't reported or doesn't add up;
 - its prompt is at or above the row's tier (grok-4.7's row is for prompts under
   200K tokens);
@@ -20,6 +26,7 @@ A call is ``Unpriced``, never priced at a guess, when:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -29,6 +36,7 @@ from cyber_threat_pipeline.analysis.completion import Completion
 PRICES_READ = date(2026, 11, 21)
 
 _MILLION = Decimal(1_000_000)
+_DATED = re.compile(r"(?P<model>.+)-[0-9]{8}")  # a model id plus a YYYYMMDD suffix
 
 
 @dataclass(frozen=True)
@@ -57,9 +65,17 @@ class Unpriced:
     reason: str
 
 
+def _price(model: str) -> Price | None:
+    """The model's row, or its undated model's row for a dated id; None when neither exists."""
+    if model in PRICES:
+        return PRICES[model]
+    dated = _DATED.fullmatch(model)
+    return PRICES.get(dated["model"]) if dated else None
+
+
 def dollars(completion: Completion) -> Decimal | Unpriced:
     """What one call cost, from its reply's model and tokens; see the module docstring."""
-    price = PRICES.get(completion.model)
+    price = _price(completion.model)
     if price is None:
         return Unpriced(f"no price for model {completion.model}")
     tokens = (completion.input_tokens, completion.cached_input_tokens, completion.output_tokens)
