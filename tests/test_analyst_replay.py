@@ -13,15 +13,18 @@ Three gold questions per run, each with its sql, explanation and judge reply:
 
 Each body goes through the code the eval runs: the provider's completion call as
 ``ask`` and the eval bind it (``requests.post`` or ``anthropic.Anthropic`` faked
-to return the body), ``extract_sql`` and the guard, ``judge_answer``,
-``prices.dollars`` and ``compare``. The expected values are what the runs' JSON
-reports recorded for each call. The one difference is the judge's dollars: the
-reports left every judge call unpriced ("no price for model
-claude-haiku-4-5-20251001"), and ``prices.py`` now prices a dated id at its
-model's row, claude-haiku-4-5's $1 input and $5 output per 1M tokens.
+to return the body), ``extract_sql`` and the guard, ``judge_answer`` and
+``prices.dollars``. The expected values are what the runs' JSON reports recorded
+for each call. The one difference is the judge's dollars: the reports left every
+judge call unpriced ("no price for model claude-haiku-4-5-20251001"), and
+``prices.py`` now prices a dated id at its model's row, claude-haiku-4-5's $1
+input and $5 output per 1M tokens.
 
-No network, no key, no database. q01's compare isn't replayed: it needs the rows
-the live run read, and a report keeps rows only for a failed question.
+``compare`` runs on rows, not on a body: the q13 and q16 tests feed it the rows
+the reports recorded (q13's gold and model samples; q16's empty results). q01's
+compare isn't replayed: a report keeps rows only for a failed question.
+
+No network, no key, no database.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ from cyber_threat_pipeline.analyst import __main__ as cli
 from cyber_threat_pipeline.analyst import evaluate, guard, prices, prompt
 from cyber_threat_pipeline.analyst.compare import compare
 from cyber_threat_pipeline.core.config import Settings
-from tests.conftest import check_create_kwargs
+from tests.conftest import check_create_kwargs, recorded_keys
 
 _REPLIES = Path(__file__).parent / "fixtures" / "analyst_replies"
 
@@ -280,8 +283,12 @@ def test_a_recorded_reply_reads_and_prices_as_its_report_recorded(
     ) == expected[:6]
     assert prices.dollars(completion) == Decimal(expected.dollars)
     assert completion.text == _message_text(served.body)
-    # RECORD=1 would write the replayed reply back byte for byte.
-    assert json.dumps(completion.raw, indent=2) + "\n" == _path(*key).read_text("utf-8")
+    if "choices" in served.body:
+        # xAI: requests returns the JSON as sent, so RECORD=1 writes the reply back byte for byte.
+        assert json.dumps(completion.raw, indent=2) + "\n" == _path(*key).read_text("utf-8")
+    else:
+        # Claude: raw is the installed anthropic's model_dump; see recorded_keys.
+        assert recorded_keys(completion.raw, served.body) == served.body
 
 
 @pytest.mark.parametrize(

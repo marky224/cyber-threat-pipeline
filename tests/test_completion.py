@@ -20,7 +20,7 @@ import pytest
 from anthropic.types import Message
 
 from cyber_threat_pipeline.analysis import claude, grok, providers
-from tests.conftest import check_create_kwargs
+from tests.conftest import check_create_kwargs, recorded_keys
 
 _REPLIES = Path(__file__).parent / "fixtures" / "analyst_replies"
 
@@ -75,10 +75,24 @@ def test_complete_claude_reads_a_recorded_reply(monkeypatch: pytest.MonkeyPatch)
     assert (completion.input_tokens, completion.cached_input_tokens) == (2315, 0)
     assert completion.output_tokens == 38
     assert completion.reasoning_tokens is None
-    assert completion.raw == body
+    assert recorded_keys(completion.raw, body) == body  # raw is the SDK's model_dump
     (request,) = fake.requests
     assert request["max_tokens"] == 50
     assert not {"temperature", "top_p", "top_k"} & request.keys()
+
+
+def test_complete_claude_strips_whitespace_around_the_reply_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The recorded texts have none, so this body's text gains two spaces before it and a newline after.
+    body = _recorded("claude", "q01-explanation")
+    body["content"][0]["text"] = "  " + body["content"][0]["text"] + "\n"
+    _install_claude(monkeypatch, body)
+    completion = claude.complete_claude("q", api_key="k", model="claude-sonnet-4-6", max_tokens=50)
+    assert completion.text == (
+        "The indicator type with the most indicators is **domain**, which has **10,604** "
+        "indicators. This makes it the most common indicator type in the dataset."
+    )
 
 
 def test_complete_claude_counts_cache_reads_and_writes_as_input(
@@ -183,6 +197,19 @@ def test_complete_grok_bills_reasoning_reported_apart(monkeypatch: pytest.Monkey
     assert completion.output_tokens == 46 + 485
     assert completion.reasoning_tokens == 485
     assert completion.raw == body
+
+
+def test_complete_grok_strips_whitespace_around_the_reply_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The recorded texts have none, so this body's text gains two spaces before it and a newline after.
+    body = _recorded("grok", "q16-explanation")
+    message = body["choices"][0]["message"]
+    message["content"] = "  " + message["content"] + "\n"
+    _install_xai(monkeypatch, body)
+    assert _complete_grok(temperature=0).text == (
+        "No pulses were created in any month of 2025. The query returned no rows."
+    )
 
 
 def test_complete_grok_bills_completion_when_reasoning_is_inside_it(
