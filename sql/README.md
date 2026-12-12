@@ -45,15 +45,25 @@ so run it as the owner dbt builds as. Apply it before deploying a
    Store `grafana_login`'s password in Grafana Cloud's data-source config.
    See the runbook (private) for details.
 5. Create the analyst's login through psql on the owner URL, never in Neon's
-   SQL editor or on its Roles page. No statement holds the password: psql's
-   `\password` prompts for it and sends only a SCRAM verifier, so it never
-   reaches a query history or a statement log.
+   SQL editor or on its Roles page (the Console only resets its password,
+   below). Neon refuses psql's `\password` ("Neon only supports being given
+   plaintext passwords"), and Neon's docs say a password set in SQL is kept
+   in `pg_stat_statements` and the SQL editor's query history. So the role
+   gets a throwaway password while it can't log in, and Neon generates the
+   real one:
    ```bash
    psql "$NEON_DATABASE_URL" -v ON_ERROR_STOP=1
    ```
    ```sql
    CREATE ROLE analyst_login LOGIN IN ROLE analyst_ro;
-   \password analyst_login
+   ALTER ROLE analyst_login NOLOGIN;
+   ALTER ROLE analyst_login WITH PASSWORD '<throwaway: letters and digits>';
+   ```
+   In the Neon Console, open the branch's roles and reset `analyst_login`'s
+   password. Neon generates it and keeps the role's attributes, memberships
+   and grants; save it. Then, back in psql:
+   ```sql
+   ALTER ROLE analyst_login LOGIN;
    ALTER ROLE analyst_login SET statement_timeout = '5s';
    ALTER ROLE analyst_login SET default_transaction_read_only = on;
    ALTER ROLE analyst_login SET idle_in_transaction_session_timeout = '30s';
@@ -66,3 +76,6 @@ so run it as the owner dbt builds as. Apply it before deploying a
    -- false
    SELECT has_schema_privilege('analyst_login', 'raw', 'usage');
    ```
+   Build `ANALYST_DATABASE_URL` from the pooled owner URL with `analyst_login`
+   and the generated password, its special characters percent-encoded (an
+   unencoded `@` moves the rest of the password into the host).
