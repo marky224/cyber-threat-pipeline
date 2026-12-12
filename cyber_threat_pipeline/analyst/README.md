@@ -78,7 +78,10 @@ run per provider side by side. With `RECORD=1`, each reply body (no headers, so
 no key) goes under `<stamp>-<provider>-replies/`. The markdown escapes control
 characters in every model-written string. The report also records
 `brief_input.generated_at` at the start and the end, and warns when a dbt build
-ran during the eval.
+ran during the eval. A few replies recorded with `RECORD=1` are committed under
+`tests/fixtures/analyst_replies/` for the offline replay test
+(`tests/test_analyst_replay.py`): they hold only aggregate mart values that the
+site or the public feeds already show, and no key.
 
 ## The check
 

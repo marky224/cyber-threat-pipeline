@@ -1,0 +1,39 @@
+{
+  "id": "cb9456e4-4190-94d2-a36b-af4c0dcb46ca",
+  "object": "chat.completion",
+  "created": 1797049599,
+  "model": "grok-4.7",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "```sql\nSELECT type\nFROM marts.mart_indicator_freshness\nWHERE freshness_bucket = 'expiring_le_30d'\nORDER BY indicator_count DESC, type ASC\nLIMIT 1;\n```",
+        "reasoning_content": "Identifying the indicator type with the most indicators expiring in the next 30 days, breaking ties alphabetically.\n\nThe relevant table is marts.mart_indicator_freshness. The bucket expiring_le_30d contains indicators expiring within 30 days.\n\nThe query will order by indicator_count descending and type ascending, then limit to one row. It returns only the type name.",
+        "refusal": null
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 3349,
+    "completion_tokens": 46,
+    "total_tokens": 3880,
+    "prompt_tokens_details": {
+      "text_tokens": 3349,
+      "audio_tokens": 0,
+      "image_tokens": 0,
+      "cached_tokens": 3328
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 485,
+      "audio_tokens": 0,
+      "accepted_prediction_tokens": 0,
+      "rejected_prediction_tokens": 0
+    },
+    "num_sources_used": 0,
+    "cost_in_usd_ticks": 48920000
+  },
+  "system_fingerprint": "fp_b507827d1c19f448",
+  "service_tier": "default"
+}
