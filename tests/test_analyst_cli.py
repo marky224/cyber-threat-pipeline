@@ -2,16 +2,17 @@
 
 ``ask``: settings, call order, refusals, escaping and dollars. ``eval`` and
 ``check``: setup errors, and which model each provider runs. No network and no
-database. xAI's replies are hand-written bodies in the shape its
-chat-completions reference documents (a test double, as in test_completion.py),
-served by a fake ``requests.post``; Anthropic's are real ``Message`` objects
-from a fake client. The runner's connect, session check and run are fakes that
+database. xAI's replies are a body recorded in the live eval of 2026-12-11
+(Grok's SQL reply to q01, ``tests/fixtures/analyst_replies/``) with its text
+replaced by each test's, served by a fake ``requests.post``; Anthropic's are
+real ``Message`` objects from a fake client. The runner's connect, session check and run are fakes that
 record the order of events, and ``evaluate.evaluate`` is a fake in the eval
 tests, which only check what the command line passes it.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -34,16 +35,15 @@ _ESC = "\x1b[2J\x1b]0;pwned\x07"
 _ESCAPED = "\\x1b[2J\\x1b]0;pwned\\x07"
 
 
+_RECORDED_XAI = Path(__file__).parent / "fixtures" / "analyst_replies" / "grok" / "q01-sql.json"
+
+
 def _xai(content: str) -> dict[str, Any]:
-    return {
-        "object": "chat.completion",
-        "model": "grok-4.7",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
-                     "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
-                  "prompt_tokens_details": {"cached_tokens": 0},
-                  "completion_tokens_details": {"reasoning_tokens": 0}},
-    }  # fmt: skip
+    """The recorded reply with ``content`` as its text. Its usage: 3,343 input tokens (1,152
+    cached), 35 completion and 144 reasoning tokens reported apart, so 179 billed output."""
+    body: dict[str, Any] = json.loads(_RECORDED_XAI.read_text("utf-8"))
+    body["choices"][0]["message"]["content"] = content
+    return body
 
 
 class _Response:
@@ -131,7 +131,7 @@ def test_an_answer_runs_the_sql_call_before_the_query_and_the_explanation_after(
     assert world.ran == ["SELECT tag FROM marts.mart_threat_tags LIMIT 1001"]
     assert "SELECT tag FROM marts.mart_threat_tags LIMIT 1001" in out
     assert "ransomware" in out and "(1 rows)" in out and "Ransomware leads." in out
-    assert "sql: grok-4.7, stop stop, tokens in 10 (cached 0), out 5" in out
+    assert "sql: grok-4.7, stop stop, tokens in 3,343 (cached 1,152), out 179" in out
 
 
 def test_ask_connects_with_the_analyst_url_never_neon_database_url(
@@ -270,11 +270,14 @@ def test_ask_prints_each_call_s_dollars_and_the_total(
     world.replies = ["```sql\nselect 1\n```", "One."]
     code, out = _ask(capsys)
     assert code == 0
-    # grok-4.7: 10 input tokens at $2 and 5 output tokens at $6, per 1M tokens.
+    # grok-4.7, per 1M tokens: (3,343 - 1,152) input at $2, 1,152 cached at $0.50 and 179
+    # output at $6 is $0.006032, as the recorded run priced it; both calls get that reply.
     assert (
-        "sql: grok-4.7, stop stop, tokens in 10 (cached 0), out 5 (reasoning 0), $0.000050" in out
+        "sql: grok-4.7, stop stop, tokens in 3,343 (cached 1,152), out 179 (reasoning 144), "
+        "$0.006032" in out
     )
-    assert "total: $0.0001" in out
+    assert "explanation: grok-4.7, stop stop" in out
+    assert "total: $0.0121" in out
 
 
 def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:

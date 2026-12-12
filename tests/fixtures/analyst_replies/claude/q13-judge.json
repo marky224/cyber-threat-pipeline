@@ -1,0 +1,33 @@
+{
+  "id": "msg_011ChwCn2hFAqbDHtJpEviay",
+  "container": null,
+  "content": [
+    {
+      "citations": null,
+      "text": "```json\n{\n  \"claims\": [\n    {\n      \"claim\": \"The indicator type with the most indicators expiring in the next 30 days is **IPv4**\",\n      \"supported\": true\n    },\n    {\n      \"claim\": \"IPv4 addresses make up the largest group of threat indicators that will need to be refreshed or reviewed within the next 30 days\",\n      \"supported\": true\n    }\n  ]\n}\n```",
+      "type": "text"
+    }
+  ],
+  "diagnostics": null,
+  "model": "claude-haiku-4-5-20251001",
+  "role": "assistant",
+  "stop_details": null,
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "type": "message",
+  "usage": {
+    "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 0
+    },
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "inference_geo": "not_available",
+    "input_tokens": 297,
+    "output_tokens": 107,
+    "output_tokens_details": null,
+    "server_tool_use": null,
+    "service_tier": "standard",
+    "speed": "standard"
+  }
+}

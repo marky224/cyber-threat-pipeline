@@ -66,9 +66,11 @@ Claude Haiku counts the explanation's supported claims; that count is reported
 and never decides a pass. The bar is 80% of the questions.
 
 Each call is priced from `prices.py`, a dated table (read 2026-11-21, USD per
-1M tokens). A call whose model has no row, whose usage is missing or doesn't
-add up, or whose prompt is above its row's tier is "unpriced", and its run's
-dollars read "incomplete", never a guess.
+1M tokens). A reply that names a listed model plus a dated suffix, such as
+`claude-haiku-4-5-20251001`, takes that model's row. A call whose model has no
+row, whose usage is missing or doesn't add up, or whose prompt is above its
+row's tier is "unpriced", and its run's dollars read "incomplete", never a
+guess.
 
 Reports go to `analyst-evals/` (gitignored, since they hold live mart values):
 `<UTC stamp>-<provider>.json` and `.md` per run, and `compare.md`, the latest
@@ -76,7 +78,10 @@ run per provider side by side. With `RECORD=1`, each reply body (no headers, so
 no key) goes under `<stamp>-<provider>-replies/`. The markdown escapes control
 characters in every model-written string. The report also records
 `brief_input.generated_at` at the start and the end, and warns when a dbt build
-ran during the eval.
+ran during the eval. A few replies recorded with `RECORD=1` are committed under
+`tests/fixtures/analyst_replies/` for the offline replay test
+(`tests/test_analyst_replay.py`): they hold only aggregate mart values that the
+site or the public feeds already show, and no key.
 
 ## The check
 
@@ -116,13 +121,13 @@ example, not the full list:
   not a valid connection URL …`, that never quotes the URL (libpq's own message
   quotes the token it can't read, which can be the password).
 - **A connect that fails:** `cannot connect:` and the connect error's first
-  line, as libpq or psycopg wrote it: such as libpq's `connection to server at
-  "<host>", port <port> failed: …` (with the user, for a refused login),
-  psycopg's `failed to resolve host '<host>': …` when the name doesn't resolve,
-  or psycopg's `connection timeout expired`, which names neither. None of these
-  names the password as long as its special characters are percent-encoded: an
-  unencoded `@` ends the password early, and the rest of it is printed as part
-  of the host.
+  line, as libpq or psycopg wrote it: such as `connection failed: connection to
+  server at "<host>", port <port> failed: …`, libpq's message after psycopg's
+  prefix (with the user, for a refused login), psycopg's `failed to resolve
+  host '<host>': …` when the name doesn't resolve, or psycopg's `connection
+  timeout expired`, which names neither. None of these names the password as
+  long as its special characters are percent-encoded: an unencoded `@` ends the
+  password early, and the rest of it is printed as part of the host.
 - **A query error the connection survives:** its SQLSTATE (`None` when it has
   none) and message, after `Query error:` in `ask`, as that question's reason
   in the eval's report, and in that query's failure line in the check: such as

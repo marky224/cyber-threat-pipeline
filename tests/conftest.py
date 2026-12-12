@@ -90,6 +90,20 @@ def check_create_kwargs(kwargs: Mapping[str, object]) -> None:
         raise TypeError(f"messages.create() got unexpected keyword arguments {unknown}")
 
 
+def recorded_keys(raw: Mapping[str, Any], body: Mapping[str, Any]) -> dict[str, Any]:
+    """A Claude reply's ``raw`` cut to the keys its recorded ``body`` holds, top level and usage.
+
+    A recorded Claude body is the installed anthropic's ``Message.model_dump(mode="json")``,
+    so a release that adds an optional field to Message or Usage adds a key to ``raw`` with no
+    change in behaviour. Comparing the cut ``raw`` with ``body`` ignores such a key, and still
+    fails on a recorded key that is missing or holds another value.
+    """
+    kept = {key: raw[key] for key in body if key in raw}
+    if isinstance(body.get("usage"), Mapping) and isinstance(raw.get("usage"), Mapping):
+        kept["usage"] = {key: raw["usage"][key] for key in body["usage"] if key in raw["usage"]}
+    return kept
+
+
 class FakeJudgeClient:
     """Stands in for ``anthropic.Anthropic`` inside analysis/judge.py. No network.
 
