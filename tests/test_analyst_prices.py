@@ -86,6 +86,11 @@ def test_a_call_with_missing_usage_is_unpriced(call: Completion, reason: str) ->
             "no price for model claude-haiku-4-5-2025",
             id="short-date",
         ),
+        pytest.param(
+            _call("claude-haiku-4-5-20251001-preview", cached=0),
+            "no price for model claude-haiku-4-5-20251001-preview",
+            id="text-after-the-date",
+        ),
         pytest.param(_call(cached=4_000), "usage doesn't add up", id="cached-above-input"),
         pytest.param(_call(output=-1), "usage doesn't add up", id="negative"),
         pytest.param(
