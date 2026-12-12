@@ -122,7 +122,7 @@ example, not the full list:
   quotes the token it can't read, which can be the password).
 - **A connect that fails:** `cannot connect:` and the connect error's first
   line, as libpq or psycopg wrote it: such as `connection failed: connection to
-  server at "<host>", port <port> failed: …`, libpq's message after psycopg's
+  server at "<address>", port <port> failed: …`, libpq's message after psycopg's
   prefix (with the user, for a refused login), psycopg's `failed to resolve
   host '<host>': …` when the name doesn't resolve, or psycopg's `connection
   timeout expired`, which names neither. None of these names the password as

@@ -38,7 +38,7 @@ example, not the full list:
   error quotes the token it can't read, which can be the password (``_connect``);
 - a connect that fails: the connect error's first line, as libpq or psycopg
   wrote it (``_connect``), such as ``connection failed: connection to server at
-  "<host>", port <port> failed: ...``, libpq's message after psycopg's prefix
+  "<address>", port <port> failed: ...``, libpq's message after psycopg's prefix
   (with the user, for a refused login), psycopg's ``failed to resolve host
   '<host>': ...`` or psycopg's ``connection timeout expired``, which names
   neither. None of these names the password as long as its special characters
