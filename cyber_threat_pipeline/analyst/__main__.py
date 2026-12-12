@@ -37,12 +37,13 @@ example, not the full list:
 - a URL libpq can't parse: a fixed line that never quotes it, since libpq's parse
   error quotes the token it can't read, which can be the password (``_connect``);
 - a connect that fails: the connect error's first line, as libpq or psycopg
-  wrote it (``_connect``), such as libpq's ``connection to server at "<host>",
-  port <port> failed: ...`` (with the user, for a refused login), psycopg's
-  ``failed to resolve host '<host>': ...`` or psycopg's ``connection timeout
-  expired``, which names neither. None of these names the password as long as
-  its special characters are percent-encoded: an unencoded ``@`` ends the
-  password early, and the rest of it is printed as part of the host;
+  wrote it (``_connect``), such as ``connection failed: connection to server at
+  "<host>", port <port> failed: ...``, libpq's message after psycopg's prefix
+  (with the user, for a refused login), psycopg's ``failed to resolve host
+  '<host>': ...`` or psycopg's ``connection timeout expired``, which names
+  neither. None of these names the password as long as its special characters
+  are percent-encoded: an unencoded ``@`` ends the password early, and the rest
+  of it is printed as part of the host;
 - a query error the connection survives: its SQLSTATE (``None`` when it has
   none) and message (``runner._message``), such as the server's ``22012:
   division by zero`` or psycopg's ``None: date too large (after year 10K)`` for

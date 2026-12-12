@@ -121,13 +121,13 @@ example, not the full list:
   not a valid connection URL …`, that never quotes the URL (libpq's own message
   quotes the token it can't read, which can be the password).
 - **A connect that fails:** `cannot connect:` and the connect error's first
-  line, as libpq or psycopg wrote it: such as libpq's `connection to server at
-  "<host>", port <port> failed: …` (with the user, for a refused login),
-  psycopg's `failed to resolve host '<host>': …` when the name doesn't resolve,
-  or psycopg's `connection timeout expired`, which names neither. None of these
-  names the password as long as its special characters are percent-encoded: an
-  unencoded `@` ends the password early, and the rest of it is printed as part
-  of the host.
+  line, as libpq or psycopg wrote it: such as `connection failed: connection to
+  server at "<host>", port <port> failed: …`, libpq's message after psycopg's
+  prefix (with the user, for a refused login), psycopg's `failed to resolve
+  host '<host>': …` when the name doesn't resolve, or psycopg's `connection
+  timeout expired`, which names neither. None of these names the password as
+  long as its special characters are percent-encoded: an unencoded `@` ends the
+  password early, and the rest of it is printed as part of the host.
 - **A query error the connection survives:** its SQLSTATE (`None` when it has
   none) and message, after `Query error:` in `ask`, as that question's reason
   in the eval's report, and in that query's failure line in the check: such as
