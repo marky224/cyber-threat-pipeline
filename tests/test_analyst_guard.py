@@ -735,6 +735,53 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
             "rendering changes an interval literal: '- 1 day'",
             id="interval-spaced-minus",
         ),
+        # A field word after a string that doesn't follow INTERVAL: Postgres
+        # rejects the text (the word needs AS as a column label), while sqlglot
+        # 30.40.0 writes it as an alias ('12' AS hour) and the rendering runs
+        # with '12' read as 12 seconds (30.21.0 folded it into an interval).
+        pytest.param(
+            "select count(*) from marts.mart_top_pulses "
+            "where created > (select now() - interval '7' day + '12' hour)",
+            "rendering changes an interval literal: '12 hour'",
+            id="field-word-after-a-second-string-in-a-filter",
+        ),
+        pytest.param(
+            "select interval '1' day + '2' hour",
+            "rendering changes an interval literal: '2 hour'",
+            id="field-word-after-a-second-string-hour",
+        ),
+        pytest.param(
+            "select interval '1' day + '30' minute",
+            "rendering changes an interval literal: '30 minute'",
+            id="field-word-after-a-second-string-minute",
+        ),
+        pytest.param(
+            "select now() + '1' day",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-plain-string",
+        ),
+        pytest.param(
+            "select created + '1' day from marts.mart_top_pulses",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-plain-string-and-a-column",
+        ),
+        pytest.param(
+            "select now() + $$1$$ day",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-dollar-quoted-string",
+        ),
+        # A quoted "day" is a column alias to Postgres (1 second), never a field
+        # word; sqlglot reads it as the unit and writes '1 DAY'.
+        pytest.param(
+            "select interval '1' \"day\"",
+            "rendering changes an interval literal: '1'",
+            id="quoted-field-word",
+        ),
+        pytest.param(
+            "select now() - interval '7' \"day\"",
+            "rendering changes an interval literal: '7'",
+            id="quoted-field-word-in-arithmetic",
+        ),
         # Postgres prints '%Y' as '%6'; the rendering would print the year.
         pytest.param(
             "select to_char(current_date, '%Y')",
