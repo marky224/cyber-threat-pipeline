@@ -187,6 +187,13 @@ def test_deeply_nested_text_is_refused() -> None:
     assert reason.startswith("parse error: Maximum recursion depth exceeded while parsing")
 
 
+def test_text_too_deep_to_render_is_refused() -> None:
+    # sqlglot parses 400 unary minus signs but overflows writing them back
+    # (a RecursionError in its generator); under pytest that holds from about
+    # 320 to 460 signs, and above that the parser raises its own error.
+    assert _reason("select " + "- " * 400 + "1") == "query is too deeply nested"
+
+
 # --- rule 7: tables --------------------------------------------------------------
 
 
@@ -419,6 +426,18 @@ def test_malformed_number_is_refused() -> None:
     # joined by a Dot (sqlglot 30.21.0 raised a plain ValueError here instead).
     sql = "select round(.100.0 * 2, 1) from marts.mart_cve_enrichment"
     assert _reason(sql) == "rendering is not stable: syntax not allowed: Dot"
+
+
+def test_plain_error_from_sqlglot_is_refused_as_a_parse_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sqlglot.parse raising ValueError (a test double), as 30.21.0 did on .100.0."""
+
+    def raise_value_error(*args: object, **kwargs: object) -> None:
+        raise ValueError("Invalid numeric literal: '0.100.0'")
+
+    monkeypatch.setattr(sqlglot, "parse", raise_value_error)
+    assert _reason("select 1") == "parse error: Invalid numeric literal: '0.100.0'"
 
 
 # --- rule 8: rendering, cap and fixpoint ------------------------------------------
