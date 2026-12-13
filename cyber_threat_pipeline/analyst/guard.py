@@ -21,7 +21,12 @@ The rules, in order:
    their backslashes, so a rendering could turn the rest of a string into SQL.
 5. A typed function must be on ``_FUNCTIONS``, and an ``Anonymous`` one's
    lower-cased name on ``_FUNCTION_NAMES``. A schema-qualified function call is
-   refused. A function in FROM is checked here, as a function.
+   refused. A function in FROM is checked here, as a function. A date_part or
+   EXTRACT unit that sqlglot reads from a string or a word must be one plain
+   word (letters and underscores): sqlglot has written such a unit back as
+   bare SQL (30.21.0 did for date_part's string, and 30.40.0 still does for a
+   quoted EXTRACT unit), so ``'epoch from x), pg_sleep(4), extract(year'`` is
+   refused where the model wrote it.
 6. A cast must be to one of the built-in types in ``_CAST_TYPES``.
 7. Identifiers are first normalized the way Postgres folds them (unquoted names
    to lower case; quoted ones stay as written), so sqlglot's scope analysis
@@ -39,22 +44,22 @@ The rules, in order:
    run, not only the tree it first read.
 9. sqlglot also rewrites some literals: it writes an interval string it reads
    as one number and unit in its own form (``'P1D'`` and ``'+1 day'`` become
-   ``'1 DAY'``) and converts to_char formats through its own notation
-   (``'%Y'`` becomes ``'YYYY'``). The guard reads both kinds from the tokens
-   of the model's text and of the rendering, and refuses the query unless
-   they match: interval text ignoring case and whitespace, as Postgres reads
-   it, and to_char formats exactly, since their patterns are case-sensitive.
-   A field word after an interval string is read as part of it when the
-   string is a whole number (``interval '1' day`` is ``1 day``, as the
-   rendering writes it). After any other string the query is refused:
-   Postgres reads the word as a field limit and drops the smaller units
-   (``interval '1.5' hour`` is 1 hour, ``interval '36 hours' day`` is 0),
-   while the rendering keeps them, either inside the string (``'1.5 HOUR'``
-   is 1:30) or with the word written as a column alias
-   (``INTERVAL '36 HOURS' AS day``). A to_char format must be one plain
-   string literal, checked on the tree: sqlglot converts strings nested
-   anywhere in that argument (``('%Y')``, ``'%Y'::text``, ``coalesce('%Y', ...)``),
-   where the tokens can't show it.
+   ``'1 DAY'``), keeps any other interval text as written (``'1 day 12:00'``)
+   and converts to_char formats through its own notation (``'%Y'`` becomes
+   ``'YYYY'``). The guard reads both kinds from the tokens of the model's text
+   and of the rendering, and refuses the query unless they match: interval
+   text ignoring case and whitespace, as Postgres reads it, and to_char formats
+   exactly, since their patterns are case-sensitive. A field word after an
+   interval string is read as part of it when the string is a whole number
+   (``interval '1' day`` is ``1 day``, as the rendering writes it). After any
+   other string the query is refused: Postgres reads the word as a field limit
+   and drops the smaller units (``interval '1.5' hour`` is 1 hour,
+   ``interval '36 hours' day`` is 0), while the rendering keeps them, either
+   inside the string (``'1.5 HOUR'`` is 1:30) or with the word written as a
+   column alias (``INTERVAL '36 HOURS' AS day``). A to_char
+   format must be one plain string literal, checked on the tree: sqlglot
+   converts strings nested anywhere in that argument (``('%Y')``,
+   ``'%Y'::text``, ``coalesce('%Y', ...)``), where the tokens can't show it.
 
 Postgres reads attribute notation ``t.f`` as the function call ``f(t)``, while
 sqlglot parses it as a column, so the function allow-list doesn't see it. That
@@ -278,6 +283,7 @@ _CAST_TYPES: frozenset[DType] = frozenset(
 
 _INTEGER = re.compile(r"[0-9]+")
 _SIGNED_INTEGER = re.compile(r"[+-]?[0-9]+")
+_PLAIN_WORD = re.compile(r"[A-Za-z_]+")
 
 
 @dataclass(frozen=True)
@@ -367,7 +373,7 @@ def _check_queries(tree: exp.Expr) -> None:
 
 
 def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
-    """Rules 4-6 (node classes, strings, functions and casts) and rule 9's to_char format."""
+    """Rules 4-6 (node classes, strings, functions, units and casts) and rule 9's to_char format."""
     nodes = list(tree.walk())
     if any(isinstance(node, _ESCAPE_STRINGS) for node in nodes):
         raise _Refused("escape strings are not allowed")
@@ -381,6 +387,12 @@ def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
             raise _Refused("FETCH WITH TIES and PERCENT are not allowed")
         if isinstance(node, exp.TimeToStr) and not _plain_string(node.args.get("format")):
             raise _Refused("to_char format must be one string literal")
+        if (
+            isinstance(node, exp.Extract)
+            and isinstance(node.this, (exp.Var, exp.Literal, exp.RawString))
+            and not _PLAIN_WORD.fullmatch(node.this.name)
+        ):
+            raise _Refused("date_part or extract unit must be one plain word")
         if isinstance(node, exp.Anonymous):
             name = node.name.lower()
             if name not in _FUNCTION_NAMES:

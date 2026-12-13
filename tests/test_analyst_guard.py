@@ -427,31 +427,62 @@ def test_malformed_number_is_refused() -> None:
 @pytest.mark.parametrize(
     ("sql", "reason"),
     [
-        # date_part's unit string comes back as bare, upper-cased SQL in
-        # EXTRACT(<unit> FROM x). With no identifier in it, the rendering is a
-        # fixpoint as text, so only checking the rendering again catches what
-        # it runs.
+        # A unit sqlglot reads from a string or a word must be one plain word.
+        # sqlglot 30.40.0 writes date_part's unit string back as a string, so
+        # these would only fail in Postgres; 30.21.0 wrote it back as bare SQL
+        # (EXTRACT(EPOCH FROM CURRENT_DATE), PG_SLEEP(4), ...), and a quoted
+        # EXTRACT unit still is (below), so the unit is refused at the source.
         pytest.param(
             "select date_part('epoch from current_date), pg_sleep(4), extract(year', created) "
             "as a from marts.mart_top_pulses",
-            "rendering is not stable: function not allowed: pg_sleep",
+            "date_part or extract unit must be one plain word",
             id="date_part-unit-pg_sleep-text-fixpoint",
         ),
         pytest.param(
             "select date_part('epoch from x), (select count(*) from raw.pulses), pg_sleep(4), "
             "extract(year', created) as a from marts.mart_top_pulses",
-            "rendering is not stable: function not allowed: pg_sleep",
+            "date_part or extract unit must be one plain word",
             id="date_part-unit-pg_sleep",
         ),
         pytest.param(
             "select date_part('epoch from x), (select count(*) from raw.pulses), "
             "extract(year', created) as a from marts.mart_top_pulses",
-            "rendering is not stable: table not allowed: raw.pulses",
+            "date_part or extract unit must be one plain word",
             id="date_part-unit-raw",
+        ),
+        pytest.param(
+            "select extract('epoch from x), pg_sleep(4), extract(year' from created) "
+            "as a from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="extract-unit-pg_sleep",
+        ),
+        # sqlglot reads a quoted EXTRACT unit as a word and writes it back bare:
+        # EXTRACT(EPOCH FROM X), PG_SLEEP(4), EXTRACT(YEAR FROM created).
+        pytest.param(
+            'select extract("epoch from x), pg_sleep(4), extract(year" from created) '
+            "as a from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="extract-quoted-unit-pg_sleep",
+        ),
+        pytest.param(
+            "select date_part($$epoch from x), pg_sleep(4), extract(year$$, created) "
+            "as a from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="date_part-dollar-quoted-unit-pg_sleep",
+        ),
+        pytest.param(
+            "select date_part(' day ', created) from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="date_part-unit-with-spaces",
+        ),
+        pytest.param(
+            "select date_part('a1', created) from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="date_part-unit-with-a-digit",
         ),
     ],
 )
-def test_rendering_that_reads_as_another_query_is_refused(sql: str, reason: str) -> None:
+def test_date_part_or_extract_unit_that_is_not_one_word_is_refused(sql: str, reason: str) -> None:
     assert _reason(sql) == reason
 
 
@@ -556,6 +587,24 @@ def test_hidden_text_is_accepted_and_rendered_as_data(sql: str, rendering: str) 
             f"SELECT MAKE_DATE(2024, 1, 31) {_CAPPED}",
             (),
             id="make_date",
+        ),
+        pytest.param(
+            "select date_part('Month', created) from marts.mart_top_pulses",
+            f"SELECT DATE_PART('month', created) FROM marts.mart_top_pulses {_CAPPED}",
+            ("mart_top_pulses",),
+            id="date_part-unit-word",
+        ),
+        pytest.param(
+            "select extract('timezone_hour' from created) from marts.mart_top_pulses",
+            f"SELECT EXTRACT('timezone_hour' FROM created) FROM marts.mart_top_pulses {_CAPPED}",
+            ("mart_top_pulses",),
+            id="extract-unit-string-word",
+        ),
+        pytest.param(
+            "select extract(epoch from created) from marts.mart_top_pulses",
+            f"SELECT EXTRACT(EPOCH FROM created) FROM marts.mart_top_pulses {_CAPPED}",
+            ("mart_top_pulses",),
+            id="extract-unit-word",
         ),
     ],
 )
@@ -664,23 +713,27 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
 @pytest.mark.parametrize(
     ("sql", "reason"),
     [
-        # sqlglot keeps only the leading number and unit: Postgres reads 1 day 12:00:00.
+        # sqlglot writes interval text it reads as one number and unit its own way
+        # ('1 DAY'); Postgres reads the same interval, but the text differs.
         pytest.param(
-            "select interval '1 day 12:00'",
-            "rendering changes an interval literal: '1 day 12:00'",
-            id="interval-time-part-dropped",
+            "select interval 'P1D'",
+            "rendering changes an interval literal: 'p1d'",
+            id="interval-iso-8601",
         ),
-        # Postgres reads '7 days ago' as -7 days; the rendering says +7 days.
         pytest.param(
-            "select now() - interval '7 days ago'",
-            "rendering changes an interval literal: '7 days ago'",
-            id="interval-ago-dropped",
+            "select interval '+1 day'",
+            "rendering changes an interval literal: '+1 day'",
+            id="interval-plus-sign",
         ),
-        # An error in Postgres; the rendering would run as 1 day.
         pytest.param(
-            "select interval '1 day x'",
-            "rendering changes an interval literal: '1 day x'",
-            id="interval-bad-text-dropped",
+            "select interval '@ 1 day'",
+            "rendering changes an interval literal: '@ 1 day'",
+            id="interval-at-sign",
+        ),
+        pytest.param(
+            "select interval '- 1 day'",
+            "rendering changes an interval literal: '- 1 day'",
+            id="interval-spaced-minus",
         ),
         # Postgres prints '%Y' as '%6'; the rendering would print the year.
         pytest.param(
@@ -758,6 +811,25 @@ def test_to_char_format_that_is_not_one_string_literal_is_refused(sql: str) -> N
         (
             "select to_char(current_date, 'YYYY-MM')",
             f"SELECT TO_CHAR(CURRENT_DATE, 'YYYY-MM') {_CAPPED}",
+        ),
+        # sqlglot 30.40.0 writes interval text that isn't one number and unit back
+        # as the model wrote it, so Postgres reads what the model wrote (1 day
+        # 12:00:00, -7 days, an input error). A sqlglot that rewrites them again
+        # fails here first, and rule 9 refuses the rewritten query.
+        pytest.param(
+            "select interval '1 day 12:00'",
+            f"SELECT INTERVAL '1 day 12:00' {_CAPPED}",
+            id="interval-time-part-kept",
+        ),
+        pytest.param(
+            "select now() - interval '7 days ago'",
+            f"SELECT CURRENT_TIMESTAMP - INTERVAL '7 days ago' {_CAPPED}",
+            id="interval-ago-kept",
+        ),
+        pytest.param(
+            "select interval '1 day x'",
+            f"SELECT INTERVAL '1 day x' {_CAPPED}",
+            id="interval-bad-text-kept",
         ),
     ],
 )
