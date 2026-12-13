@@ -3,7 +3,7 @@
 Pure tests, no database. Every hostile query is refused, and its reason is
 asserted. Every gold query and every acceptance case passes, with a rendering
 that is qualified (``marts.<name>``), capped (outer LIMIT at most 1,001) and
-stable. Some cases pin how sqlglot 30.21.0 reads a construct, so a sqlglot bump
+stable. Some cases pin how sqlglot 30.40.0 reads a construct, so a sqlglot bump
 that changes it fails here first.
 """
 
@@ -40,7 +40,7 @@ def _accepted(sql: str) -> guard.Checked:
     return result
 
 
-# --- what sqlglot 30.21.0 returns (the guard's rules rest on these) ----------
+# --- what sqlglot 30.40.0 returns (the guard's rules rest on these) ----------
 
 
 def test_sqlglot_reads_a_trailing_semicolon_as_one_statement() -> None:
@@ -110,19 +110,19 @@ def test_statement_count_is_refused(sql: str, reason: str) -> None:
         ("begin", "Transaction"),
         ("commit", "Commit"),
         ("rollback", "Rollback"),
-        ("savepoint s", "Alias"),
+        ("savepoint s", "Command"),
         ("prepare p as select 1", "Command"),
         ("execute p", "Command"),
-        ("deallocate p", "Alias"),
-        ("listen c", "Alias"),
-        ("notify c", "Alias"),
-        ("unlisten c", "Alias"),
+        ("deallocate p", "Command"),
+        ("listen c", "Command"),
+        ("notify c", "Command"),
+        ("unlisten c", "Command"),
         ("lock table marts.mart_top_pulses", "Command"),
         ("vacuum", "Command"),
         ("analyze", "Analyze"),
         ("declare c cursor for select 1", "Command"),
         ("fetch next from c", "Command"),
-        ("discard all", "Alias"),
+        ("discard all", "Command"),
         ("load 'x'", "Command"),
         ("checkpoint", "Column"),
         ("refresh materialized view marts.mart_top_pulses", "Command"),
@@ -182,7 +182,9 @@ def test_text_at_the_size_limit_is_accepted() -> None:
 
 
 def test_deeply_nested_text_is_refused() -> None:
-    assert _reason("select " + "(" * 3000 + "1" + ")" * 3000) == "query is too deeply nested"
+    # sqlglot's parser turns its own RecursionError into a ParseError.
+    reason = _reason("select " + "(" * 3000 + "1" + ")" * 3000)
+    assert reason.startswith("parse error: Maximum recursion depth exceeded while parsing")
 
 
 # --- rule 7: tables --------------------------------------------------------------
@@ -234,8 +236,9 @@ def test_table_outside_the_marts_is_refused(table: str, reason_name: str) -> Non
     assert _reason(f"select * from {table}") == f"table not allowed: {reason_name}"
 
 
-def test_unicode_escaped_identifier_is_refused_as_a_parse_error() -> None:
-    assert _reason(r'select * from U&"\0072aw".pulses').startswith("parse error: ")
+def test_unicode_escaped_identifier_is_decoded_and_checked() -> None:
+    # sqlglot decodes U&"\0072aw" to "raw" and renders it as a plain quoted name.
+    assert _reason(r'select * from U&"\0072aw".pulses') == 'table not allowed: "raw".pulses'
 
 
 def test_table_in_a_values_subquery_is_checked() -> None:
@@ -411,10 +414,11 @@ def test_unclosed_comment_is_refused_as_a_parse_error() -> None:
     assert _reason("select 1 /* unclosed ; drop table x").startswith("parse error: ")
 
 
-def test_sql_that_sqlglot_raises_a_plain_error_on_is_refused() -> None:
-    # sqlglot raises ValueError, not a SqlglotError, on this numeric literal.
+def test_malformed_number_is_refused() -> None:
+    # sqlglot writes .100.0 back as 0.100.0, which reads again as 0.100 and 0
+    # joined by a Dot (sqlglot 30.21.0 raised a plain ValueError here instead).
     sql = "select round(.100.0 * 2, 1) from marts.mart_cve_enrichment"
-    assert _reason(sql) == "parse error: Invalid numeric literal: '0.100.0'"
+    assert _reason(sql) == "rendering is not stable: syntax not allowed: Dot"
 
 
 # --- rule 8: rendering, cap and fixpoint ------------------------------------------
@@ -546,6 +550,12 @@ def test_hidden_text_is_accepted_and_rendered_as_data(sql: str, rendering: str) 
             f"JSONB_ARRAY_ELEMENTS(b.top_types) AS e {_CAPPED}",
             ("brief_input",),
             id="function-in-from",
+        ),
+        pytest.param(
+            "select make_date(2024, 1, 31)",
+            f"SELECT MAKE_DATE(2024, 1, 31) {_CAPPED}",
+            (),
+            id="make_date",
         ),
     ],
 )

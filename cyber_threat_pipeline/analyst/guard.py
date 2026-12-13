@@ -34,23 +34,25 @@ The rules, in order:
    with WITH TIES or PERCENT is refused, since neither keeps a row cap. The
    rendering is then parsed again, must pass rules 1-7 again, and must render
    to the same text. sqlglot rewrites some constructs as it writes them (it
-   writes ``date_part``'s unit string back as bare SQL), so the guard checks
-   the query as it will run, not only the tree it first read.
-9. sqlglot also rewrites some literals: it reads only the leading number and
-   unit of an interval string (``'1 day 12:00'`` becomes ``'1 DAY'``) and
-   converts to_char formats through its own notation (``'%Y'`` becomes
-   ``'YYYY'``). The guard reads both kinds from the tokens of the model's text
-   and of the rendering, and refuses the query unless they match: interval
-   text ignoring case and whitespace, as Postgres reads it, and to_char formats
-   exactly, since their patterns are case-sensitive. A field word after an
-   interval string is read as part of it when the string is a whole number
-   (``interval '1' day`` is ``1 day``, as the rendering writes it). After any
-   other string the query is refused: Postgres reads the word as a field limit
-   and drops the smaller units (``interval '1.5' hour`` is 1 hour,
-   ``interval '36 hours' day`` is 0), while the rendering keeps them, either
-   inside the string (``'1.5 HOUR'`` is 1:30) or with the word written as a
-   column alias (``INTERVAL '36 HOURS' AS day``). A to_char format must be one
-   plain string literal, checked on the tree: sqlglot converts strings nested
+   writes the malformed number ``.100.0`` as ``0.100.0``, which reads again
+   as two numbers joined by a dot), so the guard checks the query as it will
+   run, not only the tree it first read.
+9. sqlglot also rewrites some literals: it writes an interval string it reads
+   as one number and unit in its own form (``'P1D'`` and ``'+1 day'`` become
+   ``'1 DAY'``) and converts to_char formats through its own notation
+   (``'%Y'`` becomes ``'YYYY'``). The guard reads both kinds from the tokens
+   of the model's text and of the rendering, and refuses the query unless
+   they match: interval text ignoring case and whitespace, as Postgres reads
+   it, and to_char formats exactly, since their patterns are case-sensitive.
+   A field word after an interval string is read as part of it when the
+   string is a whole number (``interval '1' day`` is ``1 day``, as the
+   rendering writes it). After any other string the query is refused:
+   Postgres reads the word as a field limit and drops the smaller units
+   (``interval '1.5' hour`` is 1 hour, ``interval '36 hours' day`` is 0),
+   while the rendering keeps them, either inside the string (``'1.5 HOUR'``
+   is 1:30) or with the word written as a column alias
+   (``INTERVAL '36 HOURS' AS day``). A to_char format must be one plain
+   string literal, checked on the tree: sqlglot converts strings nested
    anywhere in that argument (``('%Y')``, ``'%Y'::text``, ``coalesce('%Y', ...)``),
    where the tokens can't show it.
 
@@ -173,7 +175,7 @@ _NODES: frozenset[type[exp.Expr]] = frozenset(
     }
 )
 
-# Typed functions, by the class sqlglot 30.21.0 parses each one to.
+# Typed functions, by the class sqlglot 30.40.0 parses each one to.
 _FUNCTIONS: frozenset[type[exp.Expr]] = frozenset(
     {
         # aggregates: count, sum, avg, min, max, bool_and, bool_or, string_agg,
@@ -224,12 +226,13 @@ _FUNCTIONS: frozenset[type[exp.Expr]] = frozenset(
         exp.SplitPart,
         exp.Concat,
         # time: now and current_timestamp, current_date, date_trunc,
-        # date_part and extract, to_char
+        # date_part and extract, to_char, make_date
         exp.CurrentTimestamp,
         exp.CurrentDate,
         exp.TimestampTrunc,
         exp.Extract,
         exp.TimeToStr,
+        exp.DateFromParts,
         # set-returning: generate_series; unnest in SELECT and in FROM
         exp.ExplodingGenerateSeries,
         exp.Explode,
@@ -250,7 +253,6 @@ _FUNCTION_NAMES: frozenset[str] = frozenset(
         "jsonb_each_text",
         "jsonb_object_keys",
         "jsonb_typeof",
-        "make_date",
     }
 )
 
@@ -317,7 +319,7 @@ def check(text: str) -> Checked | Refusal:
     except RecursionError:
         return Refusal("query is too deeply nested")
     except Exception as error:
-        # sqlglot raises plain errors (ValueError and others) on some malformed
+        # sqlglot has raised plain errors (ValueError and others) on malformed
         # SQL; whatever it raises, the query is refused, never run.
         return Refusal(f"parse error: {_first_line(error)}")
     marts = tuple(sorted({table.name for table in tables}))
