@@ -801,6 +801,62 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
             "rendering changes an interval literal: '7'",
             id="quoted-field-word-in-arithmetic",
         ),
+        # Rule 9 compares counts of literals, with no position, so an interval
+        # only the rendering has (interval ('12') hour or interval $$12$$ hour,
+        # which the token scan can't read, become INTERVAL '12 HOUR') would cancel
+        # one only the model's text has. Both field-word cases are refused outright.
+        pytest.param(
+            "select count(*), interval ('12') hour from marts.mart_top_pulses "
+            "where created > (select now() - interval '7' day + '12' hour)",
+            "rendering changes an interval literal: '12 hour'",
+            id="field-word-after-a-string-beside-a-parenthesized-interval",
+        ),
+        pytest.param(
+            "select count(*), interval $$12$$ hour from marts.mart_top_pulses "
+            "where created > (select now() - interval '7' day + '12' hour)",
+            "rendering changes an interval literal: '12 hour'",
+            id="field-word-after-a-string-beside-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select now() + '1' day, interval ('1') day",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-plain-string-beside-a-parenthesized-interval",
+        ),
+        pytest.param(
+            "select created + '1' day, interval $$1$$ day from marts.mart_top_pulses",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-plain-string-beside-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select now() - interval '7' \"day\", '7' day, interval $$7$$",
+            "rendering changes an interval literal: '7'",
+            id="quoted-field-word-beside-an-alias-and-a-dollar-quoted-interval",
+        ),
+        # A second string after an interval's field word: Postgres rejects the
+        # text, while sqlglot folds it into a second interval, so now() -
+        # interval '1' day '1' hour runs as CURRENT_TIMESTAMP - INTERVAL '1 DAY'
+        # + INTERVAL '1 HOUR' (now minus 23 hours).
+        pytest.param(
+            "select now() - interval '1' day '1' hour",
+            "rendering changes an interval literal: '1 hour'",
+            id="juxtaposed-interval-in-arithmetic",
+        ),
+        pytest.param(
+            "select interval '1' day '2' hour",
+            "rendering changes an interval literal: '2 hour'",
+            id="juxtaposed-interval",
+        ),
+        pytest.param(
+            "select count(*) from marts.mart_top_pulses "
+            "where created > now() - interval '7' day '12' hour",
+            "rendering changes an interval literal: '12 hour'",
+            id="juxtaposed-interval-in-a-filter",
+        ),
+        pytest.param(
+            "select now() - interval '1' day '30' minute '5' second",
+            "rendering changes an interval literal: '30 minute'",
+            id="juxtaposed-interval-three-parts",
+        ),
         # Postgres prints '%Y' as '%6'; the rendering would print the year.
         pytest.param(
             "select to_char(current_date, '%Y')",

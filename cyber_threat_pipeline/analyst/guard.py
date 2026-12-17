@@ -56,16 +56,23 @@ The rules, in order:
    and drops the smaller units (``interval '1.5' hour`` is 1 hour,
    ``interval '36 hours' day`` is 0), while the rendering keeps them, either
    inside the string (``'1.5 HOUR'`` is 1:30) or with the word written as a
-   column alias (``INTERVAL '36 HOURS' AS day``). A field word after a string
-   that doesn't follow INTERVAL, plain or dollar-quoted, is read the same way:
-   Postgres rejects ``now() + '1' day`` (the word needs AS as a column label),
-   while the rendering writes ``'1' AS day``, so the literals differ and the
-   query is refused. Only an unquoted word is a field word: Postgres reads
-   ``interval '1' "day"`` as an interval and a column alias, while sqlglot
-   reads ``"day"`` as the unit, so that query is refused too. A to_char
-   format must be one plain string literal, checked on the tree: sqlglot
-   converts strings nested anywhere in that argument (``('%Y')``,
-   ``'%Y'::text``, ``coalesce('%Y', ...)``), where the tokens can't show it.
+   column alias (``INTERVAL '36 HOURS' AS day``). Two more field-word cases
+   are refused outright, not compared: the comparison counts literals with no
+   position, so an interval only the rendering has (``interval ('12') hour``
+   becomes ``INTERVAL '12 HOUR'``) could cancel one only the model's text has.
+   First, an unquoted field word after a plain or dollar-quoted string that
+   doesn't directly follow INTERVAL. Postgres rejects the text (the word
+   needs AS as a column label), while the rendering runs another value:
+   sqlglot writes ``now() + '1' day`` as ``'1' AS day`` (1 second), and folds
+   a second string after an interval's field word into a second interval, so
+   ``now() - interval '1' day '1' hour`` runs as now minus 23 hours
+   (``INTERVAL '1 DAY' + INTERVAL '1 HOUR'``). Second, a quoted field word
+   after an interval string: Postgres reads ``interval '1' "day"`` as an
+   interval and a column alias, while sqlglot reads ``"day"`` as the unit;
+   only an unquoted word is a field word. A to_char format must be one plain
+   string literal, checked on the tree: sqlglot converts strings nested
+   anywhere in that argument (``('%Y')``, ``'%Y'::text``,
+   ``coalesce('%Y', ...)``), where the tokens can't show it.
 
 Postgres reads attribute notation ``t.f`` as the function call ``f(t)``, while
 sqlglot parses it as a column, so the function allow-list doesn't see it. That
@@ -510,8 +517,17 @@ def _check_literals(text: str, rendering: str) -> None:
     source, rendered = Counter(_literals(text)), Counter(_literals(rendering))
     changed = (source - rendered) or (rendered - source)
     if changed:
-        kind, value = min(changed)
-        raise _Refused(f"rendering changes {kind}: {value!r}")
+        raise _Refused(_changed(min(changed)))
+
+
+def _changed(literal: tuple[str, str]) -> str:
+    kind, value = literal
+    return f"rendering changes {kind}: {value!r}"
+
+
+def _folded(text: str) -> str:
+    """Interval text as Postgres reads it: case and whitespace don't count."""
+    return " ".join(text.lower().split())
 
 
 def _literals(sql: str) -> list[tuple[str, str]]:
@@ -525,6 +541,15 @@ def _literals(sql: str) -> list[tuple[str, str]]:
             and following[:1]
             and (following[0].token_type is TokenType.STRING)
         ):
+            if (
+                len(following) > 1
+                and following[1].token_type is TokenType.IDENTIFIER
+                and following[1].text.lower() in _INTERVAL_FIELDS
+            ):
+                # interval '1' "day": Postgres reads "day" as a column alias,
+                # sqlglot as the unit. Refused outright, not compared, so no
+                # other literal can cancel it (rule 9 in the module docstring).
+                raise _Refused(_changed(("an interval literal", _folded(following[0].text))))
             found.append(_interval_literal(following[0], following[1:]))
         elif (
             token.token_type in _STRINGS
@@ -532,9 +557,11 @@ def _literals(sql: str) -> list[tuple[str, str]]:
             and following[:1]
             and _is_field_word(following[0])
         ):
-            # now() + '1' day: Postgres rejects the text, and the rendering writes
-            # the word as a column alias (rule 9 in the module docstring).
-            found.append(_interval_literal(token, following[:1]))
+            # now() + '1' day, or interval '1' day '1' hour: Postgres rejects the
+            # text, while the rendering runs another value. Refused outright, not
+            # compared, so no other literal can cancel it (rule 9 in the module
+            # docstring).
+            raise _Refused(_changed(_interval_literal(token, following[:1])))
         elif (
             token.text.lower() == "to_char"
             and following[:1]
@@ -557,7 +584,7 @@ def _interval_literal(string: Token, after: list[Token]) -> tuple[str, str]:
         if not _SIGNED_INTEGER.fullmatch(value):
             raise _Refused(f"rendering changes an interval literal: {value!r} {field}")
         value += " " + field
-    return ("an interval literal", " ".join(value.lower().split()))
+    return ("an interval literal", _folded(value))
 
 
 def _is_field_word(token: Token) -> bool:
