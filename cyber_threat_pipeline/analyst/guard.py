@@ -934,7 +934,7 @@ def _literals(sql: str) -> list[tuple[str, str]]:
             token.token_type in _STRINGS
             and not (i > 0 and tokens[i - 1].token_type is TokenType.INTERVAL)
             and following[:1]
-            and _is_stray_field(tokens, i, following[0])
+            and _is_stray_field(following[0], tokens[i - 1] if i > 0 else None)
         ):
             # now() + '1' day, or interval '1' day '1' hour: Postgres rejects the
             # text, while the rendering runs another value. Refused outright, not
@@ -944,7 +944,11 @@ def _literals(sql: str) -> list[tuple[str, str]]:
         elif (
             token.token_type in (TokenType.NUMBER, TokenType.DCOLON)
             and (end := _type_end(tokens, i)) + 1 < len(tokens)
-            and _is_stray_field(tokens, i, tokens[end + 1])
+            and _is_stray_field(
+                tokens[end + 1],
+                # A cast's operand doesn't count: its value is no interval's.
+                tokens[i - 1] if i > 0 and token.token_type is TokenType.NUMBER else None,
+            )
         ):
             # current_date - 7 day, or 7::int day: Postgres rejects the text, the
             # rendering runs (7 AS day). Refused outright like the string above.
@@ -981,17 +985,18 @@ def _is_field_word(token: Token) -> bool:
     return token.token_type is TokenType.VAR and _read(token) in _INTERVAL_FIELDS
 
 
-def _is_stray_field(tokens: list[Token], i: int, word: Token) -> bool:
-    """Whether ``word``, after the value at ``i``, is a field word no interval there takes.
+def _is_stray_field(word: Token, before: Token | None) -> bool:
+    """Whether ``word``, after a value that follows ``before``, is a field word no interval takes.
 
     MINUTE with a dotless i is an ordinary label to Postgres, and to sqlglot too
-    except right after an interval's string or number.
+    except right after an interval's string or number: after INTERVAL or another
+    field word.
     """
     return _is_field_word(word) and (
         word.text.isascii()
         or (
-            i > 0
-            and (tokens[i - 1].token_type is TokenType.INTERVAL or _is_field_word(tokens[i - 1]))
+            before is not None
+            and (before.token_type is TokenType.INTERVAL or _is_field_word(before))
         )
     )
 

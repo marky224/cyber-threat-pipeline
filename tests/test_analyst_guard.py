@@ -1685,6 +1685,18 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
             "rendering changes an interval literal: '7'",
             id="quoted-field-word-after-a-dollar-quoted-interval-in-arithmetic",
         ),
+        # Right after an interval's string or number, sqlglot reads MINUTE with a
+        # dotless i as the field, where Postgres rejects the text.
+        pytest.param(
+            "select now() - interval '1' day '1' m\N{LATIN SMALL LETTER DOTLESS I}nute",
+            "rendering changes an interval literal: '1 m\N{LATIN SMALL LETTER DOTLESS I}nute'",
+            id="dotless-i-field-word-after-a-second-string",
+        ),
+        pytest.param(
+            "select interval 1 m\N{LATIN SMALL LETTER DOTLESS I}nute",
+            "rendering changes an interval literal: '1 m\N{LATIN SMALL LETTER DOTLESS I}nute'",
+            id="dotless-i-field-word-after-a-number",
+        ),
         # Postgres prints '%Y' as '%6'; the rendering would print the year.
         pytest.param(
             "select to_char(current_date, '%Y')",
@@ -1962,6 +1974,13 @@ def test_interval_that_starts_no_literal_or_one_plain_string_is_accepted(
             "select 2 m\N{LATIN SMALL LETTER DOTLESS I}nute",
             f"SELECT 2 AS m\N{LATIN SMALL LETTER DOTLESS I}nute {_CAPPED}",
             id="label-that-only-upper-cases-to-a-field-word",
+        ),
+        # The same after a cast, whatever its operand.
+        pytest.param(
+            "select hour::int m\N{LATIN SMALL LETTER DOTLESS I}nute from (select 1 as hour) t",
+            f"SELECT CAST(hour AS INT) AS m\N{LATIN SMALL LETTER DOTLESS I}nute "
+            f"FROM (SELECT 1 AS hour) AS t {_CAPPED}",
+            id="label-that-only-upper-cases-to-a-field-word-after-a-cast",
         ),
         pytest.param(
             "select created - interval '1' day * 2 from marts.mart_top_pulses",
