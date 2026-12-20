@@ -118,6 +118,14 @@ The rules, in order:
    to_char format must be one plain string literal, checked on the tree:
    sqlglot converts strings nested anywhere in that argument (``('%Y')``,
    ``'%Y'::text``, ``coalesce('%Y', ...)``), where the tokens can't show it.
+   Last, on a query every other rule accepts, every INTERVAL that starts a
+   literal must be followed by one plain ``'...'`` string. sqlglot writes
+   ``interval $$1.5$$ hour`` and ``interval ('1.5 hour')`` as plain
+   ``INTERVAL '...'`` literals, which only the rendering has, so such a query
+   passes the comparison only when a literal the rendering drops cancels it;
+   refusing them outright closes every such pair. INTERVAL as a type
+   (``x::interval``, ``cast(x as interval)``) or as a name sqlglot reads
+   (``t.interval``) is no literal.
 
 Postgres reads attribute notation ``t.f`` as the function call ``f(t)``, while
 sqlglot parses it as a column, so the function allow-list doesn't see it. That
@@ -497,6 +505,7 @@ def check(text: str) -> Checked | Refusal:
         rendering = _render(tree, tables)
         _check_stable(rendering)
         _check_literals(text, rendering)
+        _check_interval_strings(text, tree)
     except _Refused as refused:
         return Refusal(str(refused))
     except RecursionError:
@@ -860,6 +869,23 @@ def _check_stable(rendering: str) -> None:
 
 _INTERVAL_FIELDS = frozenset({"year", "month", "day", "hour", "minute", "second"})
 _STRINGS = frozenset({TokenType.STRING, TokenType.HEREDOC_STRING})
+
+
+def _check_interval_strings(text: str, tree: exp.Expr) -> None:
+    """Rule 9, last: every INTERVAL that starts a literal is followed by one plain string."""
+    # An INTERVAL sqlglot reads as a name (t.interval, now() - interval) is an
+    # identifier in the tree, with its position.
+    names = {identifier.meta.get("start") for identifier in tree.find_all(exp.Identifier)}
+    tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
+    for i, token in enumerate(tokens):
+        if (
+            token.token_type is TokenType.INTERVAL
+            and token.start not in names
+            # x::interval and cast(x as interval) are the type.
+            and not (i > 0 and tokens[i - 1].token_type in (TokenType.DCOLON, TokenType.ALIAS))
+            and not (tokens[i + 1 : i + 2] and tokens[i + 1].token_type is TokenType.STRING)
+        ):
+            raise _Refused("interval literal must be one plain string")
 
 
 def _check_literals(text: str, rendering: str) -> None:

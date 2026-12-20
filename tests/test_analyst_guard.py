@@ -1804,6 +1804,88 @@ def test_to_char_format_that_is_not_one_string_literal_is_refused(sql: str) -> N
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # The rendering drops the first interval literal and writes the dollar-quoted
+        # one as INTERVAL '1.5 HOUR', so each cancels the other in the comparison.
+        pytest.param(
+            "select fetch interval '1.5 hour', * from (select interval $$1.5$$ hour) s",
+            id="beside-fetch-as-a-column",
+        ),
+        pytest.param(
+            "select array::numeric(interval '1.5 hour')[1, 2], interval $$1.5$$ hour",
+            id="beside-a-modifier-of-array",
+        ),
+        pytest.param(
+            "select * from (select 1 union with x as (select interval '1.5 hour') select 2 "
+            "except select 3) t, (select interval $$1.5$$ hour) s",
+            id="beside-a-with-after-union",
+        ),
+    ],
+)
+def test_interval_literal_that_is_not_one_plain_string_is_refused(sql: str) -> None:
+    assert _reason(sql) == "interval literal must be one plain string"
+
+
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        # The check is the last one, so these keep the reasons they had before it.
+        ("select interval $$1.5$$ hour", "rendering changes an interval literal: '1.5 hour'"),
+        ("select interval ('1.5 hour')", "rendering is not stable"),
+    ],
+    ids=["dollar-quoted", "parenthesized"],
+)
+def test_interval_literal_refused_by_an_earlier_rule_keeps_its_reason(
+    sql: str, reason: str
+) -> None:
+    assert _reason(sql) == reason
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        ("select '1 day'::interval", f"SELECT CAST('1 day' AS INTERVAL) {_CAPPED}"),
+        ("select cast('1 day' as interval)", f"SELECT CAST('1 day' AS INTERVAL) {_CAPPED}"),
+        ("select interval '1 day'", f"SELECT INTERVAL '1 DAY' {_CAPPED}"),
+        ("select interval '7' day", f"SELECT INTERVAL '7 DAY' {_CAPPED}"),
+        # INTERVAL as a name starts no literal.
+        (
+            "select interval from (select 1 as interval) t",
+            f"SELECT interval FROM (SELECT 1 AS interval) AS t {_CAPPED}",
+        ),
+        (
+            "select t.interval from (select 1 as interval) t order by interval",
+            f"SELECT t.interval FROM (SELECT 1 AS interval) AS t ORDER BY interval {_CAPPED}",
+        ),
+        (
+            "select now() - interval from (select interval '1 day' as interval) t",
+            "SELECT CURRENT_TIMESTAMP - interval "
+            f"FROM (SELECT INTERVAL '1 DAY' AS interval) AS t {_CAPPED}",
+        ),
+        (
+            "with interval as (select 1 as a) select * from interval",
+            f"WITH interval AS (SELECT 1 AS a) SELECT * FROM interval {_CAPPED}",
+        ),
+    ],
+    ids=[
+        "cast-operator",
+        "cast",
+        "plain-string",
+        "whole-number-and-a-field-word",
+        "name",
+        "name-after-a-dot-and-in-order-by",
+        "name-in-arithmetic",
+        "cte-name",
+    ],
+)
+def test_interval_that_starts_no_literal_or_one_plain_string_is_accepted(
+    sql: str, rendering: str
+) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
     ("sql", "rendering"),
     [
         # A change of case alone doesn't count: Postgres reads interval text either way.
