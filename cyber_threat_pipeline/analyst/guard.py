@@ -29,7 +29,12 @@ The rules, in order:
    text's tokens: sqlglot 30.40.0 drops surplus ones as it parses, so the tree
    doesn't have them. The rendering would be another query than the model's,
    and a literal dropped with them would count on the text side of rule 9 only,
-   where it cancels one only the rendering has. A date_part or
+   where it cancels one only the rendering has. An ORDER BY counts with the
+   argument before it, so a function that takes none (``now``) can't have one
+   either. Names in the tokens are read as sqlglot looks them up, upper-cased:
+   ``ltrim`` with a dotless i is LTRIM to it. ``regexp_like``'s flag must be one
+   string of the letters i and c, the only flags sqlglot keeps (as ``~*`` or
+   ``~``); it drops any other. A date_part or
    EXTRACT unit that sqlglot reads from a string or a word must be one plain
    word (letters and underscores): sqlglot has written such a unit back as
    bare SQL (30.21.0 did for date_part's string, and 30.40.0 still does for a
@@ -103,6 +108,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass
 
 import sqlglot
@@ -294,7 +300,10 @@ _FUNCTION_NAMES: frozenset[str] = frozenset(
 
 # The most arguments Postgres takes for each function, by the name as written.
 # coalesce, concat, greatest, least, unnest, json_extract_path, rank and
-# dense_rank take any number (the last two before WITHIN GROUP).
+# dense_rank take any number (the last two before WITHIN GROUP). Four names
+# Postgres doesn't have need no maximum: sqlglot writes explode as UNNEST, and
+# ifnull and nvl as COALESCE, with every argument, and the to_char rule (rule 9)
+# refuses time_to_str.
 _MAX_ARGUMENTS: dict[str, int] = {
     name: most
     for most, names in (
@@ -357,6 +366,7 @@ _INTEGER = re.compile(r"[0-9]+")
 _SIGNED_INTEGER = re.compile(r"[+-]?[0-9]+")
 _PLAIN_WORD = re.compile(r"[A-Za-z_]+")
 _DECIMAL = re.compile(r"[0-9]+\.?[0-9]*([Ee][+-]?[0-9]+)?")
+_FLAGS = re.compile(r"[ic]*")
 
 _OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
 _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
@@ -524,28 +534,31 @@ def _check_written(text: str, tree: exp.Expr) -> None:
             written += re.split(r"\W", text[token.end + 1 :], maxsplit=1)[0]
             if not _DECIMAL.fullmatch(written):
                 raise _Refused(f"number must be plain decimal: {written!r}")
-        name = token.text.lower()
         if (
-            name in _MAX_ARGUMENTS
+            _read(token) in _MAX_ARGUMENTS
             and tokens[i + 1 : i + 2]
             and tokens[i + 1].token_type is TokenType.L_PAREN
             and token.start not in aliases
         ):
-            arguments = _arguments(tokens, i + 1)
-            if len(arguments) > _MAX_ARGUMENTS[name] or (
-                name == "substring" and _surplus_keyword(arguments)
-            ):
-                raise _Refused(f"too many arguments to {name}")
-            # Its one argument is the timestamp type's modifier.
-            if name == "current_timestamp" and not _precision(tokens[i + 2 : i + 4]):
-                raise _Refused(_MODIFIER)
+            _check_call(token, _arguments(tokens, i + 1))
 
 
-def _precision(inside: list[Token]) -> bool:
-    """Whether the tokens after current_timestamp's ``(`` are ``)`` or an integer and ``)``."""
-    if inside[0].token_type is TokenType.NUMBER and _INTEGER.fullmatch(inside[0].text):
-        inside = inside[1:]
-    return inside[0].token_type is TokenType.R_PAREN
+def _check_call(function: Token, arguments: list[list[Token]]) -> None:
+    """Rules 5 and 6 on one call of a function in ``_MAX_ARGUMENTS``."""
+    name = _read(function)
+    if len(arguments) > _MAX_ARGUMENTS[name] or (
+        name == "substring" and _surplus_keyword(arguments)
+    ):
+        raise _Refused(f"too many arguments to {name}")
+    # Its one argument is the timestamp type's modifier.
+    if name == "current_timestamp" and not all(
+        _INTEGER.fullmatch(_only(argument, {TokenType.NUMBER}) or "") for argument in arguments
+    ):
+        raise _Refused(_MODIFIER)
+    if name == "regexp_like" and len(arguments) == 3:
+        flag = _only(arguments[2], {TokenType.STRING})
+        if flag is None or not _FLAGS.fullmatch(flag):
+            raise _Refused("regexp_like flag must be i or c")
 
 
 def _mart_tables(tree: exp.Expr) -> list[exp.Table]:
@@ -625,6 +638,7 @@ def _check_stable(rendering: str) -> None:
     try:
         again = _parse(rendering)
         tables, _ = _inspect(again)
+        _check_written(rendering, again)
         second = _render(again, tables)
     except _Refused as refused:
         raise _Refused(f"rendering is not stable: {refused}") from None
@@ -668,7 +682,7 @@ def _literals(sql: str) -> list[tuple[str, str]]:
             if (
                 len(following) > 1
                 and following[1].token_type is TokenType.IDENTIFIER
-                and following[1].text.lower() in _INTERVAL_FIELDS
+                and _read(following[1]) in _INTERVAL_FIELDS
             ):
                 # interval '1' "day": Postgres reads "day" as a column alias,
                 # sqlglot as the unit. Refused outright, not compared, so no
@@ -682,7 +696,7 @@ def _literals(sql: str) -> list[tuple[str, str]]:
             token.token_type in _STRINGS
             and not (i > 0 and tokens[i - 1].token_type is TokenType.INTERVAL)
             and following[:1]
-            and _is_field_word(following[0])
+            and _is_stray_field(tokens, i, following[0])
         ):
             # now() + '1' day, or interval '1' day '1' hour: Postgres rejects the
             # text, while the rendering runs another value. Refused outright, not
@@ -692,7 +706,7 @@ def _literals(sql: str) -> list[tuple[str, str]]:
         elif (
             token.token_type in (TokenType.NUMBER, TokenType.DCOLON)
             and (end := _type_end(tokens, i)) + 1 < len(tokens)
-            and _is_field_word(tokens[end + 1])
+            and _is_stray_field(tokens, i, tokens[end + 1])
         ):
             # current_date - 7 day, or 7::int day: Postgres rejects the text, the
             # rendering runs (7 AS day). Refused outright like the string above.
@@ -700,7 +714,7 @@ def _literals(sql: str) -> list[tuple[str, str]]:
             value = f"{sql[start : tokens[end].end + 1]} {tokens[end + 1].text}"
             raise _Refused(_changed(("an interval literal", _folded(value))))
         elif (
-            token.text.lower() == "to_char"
+            _read(token) == "to_char"
             and following[:1]
             and (following[0].token_type is TokenType.L_PAREN)
         ):
@@ -726,7 +740,27 @@ def _interval_literal(string: Token, after: list[Token]) -> tuple[str, str]:
 
 def _is_field_word(token: Token) -> bool:
     """An unquoted field word: a quoted "day" is an identifier, never a field."""
-    return token.token_type is TokenType.VAR and token.text.lower() in _INTERVAL_FIELDS
+    return token.token_type is TokenType.VAR and _read(token) in _INTERVAL_FIELDS
+
+
+def _is_stray_field(tokens: list[Token], i: int, word: Token) -> bool:
+    """Whether ``word``, after the value at ``i``, is a field word no interval there takes.
+
+    MINUTE with a dotless i is an ordinary label to Postgres, and to sqlglot too
+    except right after an interval's string or number.
+    """
+    return _is_field_word(word) and (
+        word.text.isascii()
+        or (
+            i > 0
+            and (tokens[i - 1].token_type is TokenType.INTERVAL or _is_field_word(tokens[i - 1]))
+        )
+    )
+
+
+def _read(token: Token) -> str:
+    """A name as sqlglot looks it up, upper-cased (a dotless i is I, a long s is S), in lower case."""
+    return token.text.upper().lower()
 
 
 def _type_end(tokens: list[Token], i: int) -> int:
@@ -738,7 +772,7 @@ def _type_end(tokens: list[Token], i: int) -> int:
     words = i + 2
     if words < len(tokens) and tokens[words].token_type is TokenType.L_PAREN:
         words += 3
-    zone = [token.text.lower() for token in tokens[words + 1 : words + 3]] == ["time", "zone"]
+    zone = [_read(token) for token in tokens[words + 1 : words + 3]] == ["time", "zone"]
     return words + 2 if zone else i + 1
 
 
@@ -771,22 +805,26 @@ def _nesting(token: Token) -> int:
 def _second_argument(tokens: list[Token], open_paren: int) -> str | None:
     """The text of a call's second argument when it is one string token."""
     second = _arguments(tokens, open_paren)[1:2]
-    if second and len(second[0]) == 1 and second[0][0].token_type is TokenType.STRING:
-        return second[0][0].text
+    return _only(second[0], {TokenType.STRING}) if second else None
+
+
+def _only(argument: list[Token], kinds: Collection[TokenType]) -> str | None:
+    """The text of an argument that is one token of these kinds, else None."""
+    if len(argument) == 1 and argument[0].token_type in kinds:
+        return argument[0].text
     return None
 
 
 def _arguments(tokens: list[Token], open_paren: int) -> list[list[Token]]:
-    """A call's arguments, split at its own commas, up to an ORDER BY."""
-    depth = 0
+    """A call's arguments, split at its own commas; an ORDER BY belongs to the last one."""
+    depth, ordered = 0, False
     arguments: list[list[Token]] = [[]]
     for token in tokens[open_paren:]:
         if token.token_type in _CLOSING:
             depth -= 1
-        if depth == 1 and token.token_type is TokenType.COMMA:
+        ordered = ordered or (depth == 1 and token.token_type is TokenType.ORDER_BY)
+        if depth == 1 and token.token_type is TokenType.COMMA and not ordered:
             arguments.append([])
-        elif depth == 1 and token.token_type is TokenType.ORDER_BY:
-            break
         elif depth > 0:
             arguments[-1].append(token)
         if token.token_type in _OPENING:

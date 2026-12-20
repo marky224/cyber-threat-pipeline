@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
 
 from cyber_threat_pipeline.analyst import guard
 from cyber_threat_pipeline.analyst.schema import MART_NAMES
@@ -446,6 +447,46 @@ def test_function_in_from_is_refused_with_a_function_reason() -> None:
             "substring",
             id="substring-from-twice",
         ),
+        # sqlglot looks a name up in upper case, where these letters are I, S and ST.
+        pytest.param(
+            "select ltr\N{LATIN SMALL LETTER DOTLESS I}m('a','b',interval '1.5 hour'), "
+            "interval $$1.5$$ hour",
+            "ltrim",
+            id="ltrim-with-a-dotless-i",
+        ),
+        pytest.param(
+            "select \N{LATIN SMALL LETTER LONG S}tring_agg(tag, ',', interval '1.5 hour'), "
+            "interval $$1.5$$ hour from marts.mart_threat_tags",
+            "string_agg",
+            id="string_agg-with-a-long-s",
+        ),
+        pytest.param(
+            "select \N{LATIN SMALL LIGATURE ST}ring_agg(tag, ',', interval '1.5 hour'), "
+            "interval $$1.5$$ hour from marts.mart_threat_tags",
+            "string_agg",
+            id="string_agg-with-an-st-ligature",
+        ),
+        # A function that takes no argument has none to order.
+        pytest.param(
+            "select now(order by interval '1.5 hour'), interval $$1.5$$ hour",
+            "now",
+            id="now-with-an-order-by",
+        ),
+        pytest.param(
+            "select now( order by tag, interval '1.5 hour'), interval $$1.5$$ hour "
+            "from marts.mart_top_pulses",
+            "now",
+            id="now-with-an-order-by-of-two",
+        ),
+        # Only the quoted name is a function Postgres calls with two arguments, and
+        # sqlglot would write a column there as the unit.
+        pytest.param("select extract('year', now())", "extract", id="extract-with-a-comma"),
+        pytest.param(
+            'select "extract"(tag, created) from marts.mart_top_pulses',
+            "extract",
+            id="quoted-extract-of-a-column-unit",
+        ),
+        pytest.param("select \"position\"('abc', 'b')", "position", id="quoted-position"),
     ],
 )
 def test_call_with_too_many_arguments_is_refused(sql: str, name: str) -> None:
@@ -555,6 +596,18 @@ def test_call_with_the_most_arguments_is_accepted(call: str) -> None:
     _accepted(f"select {call} from marts.mart_top_pulses")
 
 
+@pytest.mark.parametrize(("name", "call"), _FULL_CALLS.items(), ids=_FULL_CALLS.keys())
+def test_call_with_one_argument_more_is_refused(name: str, call: str) -> None:
+    # Counted from the full call, not from the table, so a wrong maximum fails here.
+    # sqlglot itself refuses some of these calls, so the count is checked alone too.
+    tokens = Dialect.get_or_raise("postgres").tokenize(call)
+    full = guard._arguments(tokens, 1) if len(tokens) > 1 else []
+    sql = f"select {name}({', '.join(['1'] * (len(full) + 1))})"
+    with pytest.raises(guard._Refused, match=f"^too many arguments to {name}$"):
+        guard._check_written(sql, exp.select())
+    _reason(sql)
+
+
 @pytest.mark.parametrize(
     ("sql", "rendering"),
     [
@@ -587,10 +640,55 @@ def test_call_with_the_most_arguments_is_accepted(call: str) -> None:
             f"SELECT * FROM (VALUES (1, 2, 3)) AS length(a, b, c) {_CAPPED}",
         ),
         ("select 1::numeric(10, 2)", f"SELECT CAST(1 AS DECIMAL(10, 2)) {_CAPPED}"),
+        (
+            "select row_number() over (order by tag) from marts.mart_threat_tags",
+            f"SELECT ROW_NUMBER() OVER (ORDER BY tag) FROM marts.mart_threat_tags {_CAPPED}",
+        ),
     ],
 )
 def test_commas_that_are_not_surplus_arguments_are_accepted(sql: str, rendering: str) -> None:
     assert _accepted(sql).sql == rendering
+
+
+def test_call_the_rendering_writes_with_too_many_arguments_is_refused() -> None:
+    # sqlglot reads the comma as LIMIT's own and writes STRING_AGG(1, ',' LIMIT 98765, 1).
+    assert _reason("select string_agg(1 limit 98765, 1) from marts.mart_top_pulses") == (
+        "rendering is not stable: too many arguments to string_agg"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(
+            "select regexp_like('a','a',interval '1.5 hour'), interval $$1.5$$ hour", id="interval"
+        ),
+        pytest.param("select regexp_like('ab', 'a b', 'x')", id="another-flag"),
+        pytest.param("select regexp_like(tag, 'a', tag) from marts.mart_threat_tags", id="column"),
+        pytest.param(
+            "select regexp_like(tag, tag, tag order by interval '1.5 hour'), "
+            "interval $$1.5$$ hour from marts.mart_top_pulses",
+            id="column-and-an-order-by",
+        ),
+        # sqlglot keeps neither of these, though each is an i to Postgres.
+        pytest.param("select regexp_like('a', 'A', $$i$$)", id="dollar-quoted-flag"),
+        pytest.param("select regexp_like('a', 'A', ('i'))", id="parenthesized-flag"),
+    ],
+)
+def test_regexp_like_flag_that_the_rendering_drops_is_refused(sql: str) -> None:
+    assert _reason(sql) == "regexp_like flag must be i or c"
+
+
+@pytest.mark.parametrize(
+    ("flag", "operator"),
+    [("", "~"), (", 'i'", "~*"), (", 'c'", "~"), (", 'ic'", "~"), (", 'ci'", "~*")],
+    ids=["none", "i", "c", "ic", "ci"],
+)
+def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
+    # The last of the two letters wins, in Postgres as in the rendering.
+    assert _accepted(f"select regexp_like(tag, '^a'{flag}) from marts.mart_threat_tags").sql == (
+        f"SELECT tag {operator} '^a' FROM marts.mart_threat_tags {_CAPPED}"
+    )
 
 
 @pytest.mark.parametrize(
@@ -609,6 +707,11 @@ def test_commas_that_are_not_surplus_arguments_are_accepted(sql: str, rendering:
             id="current_timestamp-precision",
         ),
         pytest.param("select current_timestamp('3')", id="current_timestamp-string-precision"),
+        pytest.param(
+            "select current_t\N{LATIN SMALL LETTER DOTLESS I}mestamp(interval '1.5 hour'), "
+            "interval $$1.5$$ hour",
+            id="current_timestamp-with-a-dotless-i",
+        ),
     ],
 )
 def test_type_modifier_that_is_not_integers_is_refused(sql: str) -> None:
@@ -1200,6 +1303,13 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
             id="field-word-after-a-four-word-type-with-a-precision",
         ),
         pytest.param(
+            "select created::timestamp with t\N{LATIN SMALL LETTER DOTLESS I}me zone day "
+            "from marts.mart_top_pulses",
+            "rendering changes an interval literal: "
+            "'created::timestamp with t\N{LATIN SMALL LETTER DOTLESS I}me zone day'",
+            id="field-word-after-a-four-word-type-with-a-dotless-i",
+        ),
+        pytest.param(
             "select interval $$1$$ day",
             "rendering changes an interval literal: '1 day'",
             id="field-word-after-a-dollar-quoted-interval",
@@ -1384,6 +1494,12 @@ def test_to_char_format_that_is_not_one_string_literal_is_refused(sql: str) -> N
             "select cast(2 as int) day",
             f"SELECT CAST(2 AS INT) AS day {_CAPPED}",
             id="field-word-after-a-parenthesis",
+        ),
+        # With a dotless i it is no field word, so Postgres takes it as a label.
+        pytest.param(
+            "select 2 m\N{LATIN SMALL LETTER DOTLESS I}nute",
+            f"SELECT 2 AS m\N{LATIN SMALL LETTER DOTLESS I}nute {_CAPPED}",
+            id="label-that-only-upper-cases-to-a-field-word",
         ),
         pytest.param(
             "select created - interval '1' day * 2 from marts.mart_top_pulses",
