@@ -41,9 +41,11 @@ The rules, in order:
    quoted EXTRACT unit), so ``'epoch from x), pg_sleep(4), extract(year'`` is
    refused where the model wrote it.
 6. A cast must be to one of the built-in types in ``_CAST_TYPES``. A type
-   modifier (the ``(10, 2)`` of ``numeric(10, 2)``, and the precision of
-   ``current_timestamp(3)``) must be integer literals: sqlglot drops other text
-   there, as it does a surplus argument.
+   modifier (the ``(10, 2)`` of ``numeric(10, 2)``) must be integer literals,
+   each of them plain, quoted or in one pair of parentheses: sqlglot drops other
+   text there, as it does a surplus argument. Those of ``current_timestamp(3)``
+   and ``json(3)`` must be plain, and are read from the text's tokens, since
+   sqlglot drops them as it parses.
 7. Identifiers are first normalized the way Postgres folds them (unquoted names
    to lower case; quoted ones stay as written), so sqlglot's scope analysis
    matches a CTE reference the way Postgres does. Every table that isn't a CTE
@@ -89,7 +91,8 @@ The rules, in order:
    after a number or a cast's type name, which Postgres rejects the same way:
    sqlglot writes ``interval '1' day + 2 hour`` as
    ``INTERVAL '1 DAY' + 2 AS hour``, and ``current_date - 7 day`` and
-   ``current_date - 7::int day`` would run. Third, a quoted field word after a
+   ``current_date - 7::int day`` would run. The type name includes its modifier
+   (``7::numeric(10, 2) day``). Third, a quoted field word after a
    plain or dollar-quoted interval string: Postgres reads
    ``interval '1' "day"`` as an interval and a column alias, while sqlglot
    reads ``"day"`` as the unit; only an unquoted word is a field word. A
@@ -342,6 +345,10 @@ _MAX_ARGUMENTS: dict[str, int] = {
     for name in names.split()
 }
 
+# What sqlglot drops a type modifier of as it parses, so that the tree can't show
+# it: current_timestamp's one argument is its type's precision.
+_DROPPED_MODIFIERS = frozenset({"current_timestamp", "json"})
+
 _CAST_TYPES: frozenset[DType] = frozenset(
     {
         DType.SMALLINT,
@@ -485,7 +492,7 @@ def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
         ):
             raise _Refused("date_part or extract unit must be one plain word")
         if isinstance(node, exp.DataTypeParam) and (
-            node.args.get("expression") is not None or not _plain_integer(node.this)
+            node.args.get("expression") is not None or not _integer_modifier(node.this)
         ):
             raise _Refused(_MODIFIER)
         if isinstance(node, exp.Anonymous):
@@ -517,6 +524,15 @@ def _plain_integer(node: exp.Expr) -> bool:
     )
 
 
+def _integer_modifier(node: exp.Expr) -> bool:
+    """3, '3', (3) or ('3'): Postgres reads each as the integer."""
+    if isinstance(node, exp.Paren):
+        node = node.this
+    return (
+        isinstance(node, (exp.Literal, exp.RawString)) and _INTEGER.fullmatch(node.name) is not None
+    )
+
+
 def _check_written(text: str, tree: exp.Expr) -> None:
     """Rules 4-6 on the text's tokens: what sqlglot drops or rewrites as it parses."""
     tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
@@ -533,9 +549,12 @@ def _check_written(text: str, tree: exp.Expr) -> None:
             # 0o17 is two tokens, 0 and o17: take the rest of the word too.
             written += re.split(r"\W", text[token.end + 1 :], maxsplit=1)[0]
             if not _DECIMAL.fullmatch(written):
+                # .5_0 is two tokens too, a dot and 5_0.
+                if i > 0 and _adjoins(tokens[i - 1], token) and tokens[i - 1].text == ".":
+                    written = "." + written
                 raise _Refused(f"number must be plain decimal: {written!r}")
         if (
-            _read(token) in _MAX_ARGUMENTS
+            (_read(token) in _MAX_ARGUMENTS or _read(token) in _DROPPED_MODIFIERS)
             and tokens[i + 1 : i + 2]
             and tokens[i + 1].token_type is TokenType.L_PAREN
             and token.start not in aliases
@@ -544,14 +563,22 @@ def _check_written(text: str, tree: exp.Expr) -> None:
 
 
 def _check_call(function: Token, arguments: list[list[Token]]) -> None:
-    """Rules 5 and 6 on one call of a function in ``_MAX_ARGUMENTS``."""
+    """Rule 5 on one call, and rule 6 on a modifier in ``_DROPPED_MODIFIERS``."""
     name = _read(function)
-    if len(arguments) > _MAX_ARGUMENTS[name] or (
+    most = _MAX_ARGUMENTS.get(name)
+    if (
+        function.token_type is TokenType.IDENTIFIER
+        and function.text == "extract"
+        and arguments
+        and _only(arguments[0], _STRINGS) is not None
+    ):
+        # "extract"('year', now()) is Postgres's function; the quotes matter.
+        most = 2
+    if (most is not None and len(arguments) > most) or (
         name == "substring" and _surplus_keyword(arguments)
     ):
         raise _Refused(f"too many arguments to {name}")
-    # Its one argument is the timestamp type's modifier.
-    if name == "current_timestamp" and not all(
+    if name in _DROPPED_MODIFIERS and not all(
         _INTEGER.fullmatch(_only(argument, {TokenType.NUMBER}) or "") for argument in arguments
     ):
         raise _Refused(_MODIFIER)
@@ -764,16 +791,21 @@ def _read(token: Token) -> str:
 
 
 def _type_end(tokens: list[Token], i: int) -> int:
-    """The index where the type name after a ``::`` at ``i`` ends; a number is its own end."""
+    """The index where the type after a ``::`` at ``i`` ends; a number is its own end."""
     if tokens[i].token_type is not TokenType.DCOLON:
         return i
+    end = i + 1
+    if tokens[end + 1 : end + 2] and tokens[end + 1].token_type is TokenType.L_PAREN:
+        # Over the modifier, as in numeric(10, 2).
+        end += 1
+        depth = 1
+        while depth > 0 and end + 1 < len(tokens):
+            end += 1
+            depth -= _nesting(tokens[end])
     # timestamp with time zone and timestamp(3) with time zone; sqlglot reads any
     # other type name as one token.
-    words = i + 2
-    if words < len(tokens) and tokens[words].token_type is TokenType.L_PAREN:
-        words += 3
-    zone = [_read(token) for token in tokens[words + 1 : words + 3]] == ["time", "zone"]
-    return words + 2 if zone else i + 1
+    zone = [_read(token) for token in tokens[end + 2 : end + 4]] == ["time", "zone"]
+    return end + 3 if zone else end
 
 
 def _operand_start(tokens: list[Token], i: int) -> int:
@@ -789,13 +821,17 @@ def _operand_start(tokens: list[Token], i: int) -> int:
             return start
         here, before = tokens[start], tokens[start - 1]
         # .5, t.created, abs(2) and x[1] are written without a space.
-        part = before.end + 1 == here.start and (
+        part = _adjoins(before, here) and (
             before.token_type is TokenType.DOT
             or (here.token_type in _AFTER_NAME and _PLAIN_WORD.match(before.text) is not None)
         )
         if not part and TokenType.DCOLON not in (here.token_type, before.token_type):
             return start
         start -= 1
+
+
+def _adjoins(before: Token, token: Token) -> bool:
+    return before.end + 1 == token.start
 
 
 def _nesting(token: Token) -> int:

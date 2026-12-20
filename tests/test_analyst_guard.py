@@ -644,6 +644,11 @@ def test_call_with_one_argument_more_is_refused(name: str, call: str) -> None:
             "select row_number() over (order by tag) from marts.mart_threat_tags",
             f"SELECT ROW_NUMBER() OVER (ORDER BY tag) FROM marts.mart_threat_tags {_CAPPED}",
         ),
+        # The function Postgres has under the quoted name.
+        (
+            "select \"extract\"('year', now())",
+            f"SELECT EXTRACT('year' FROM CURRENT_TIMESTAMP) {_CAPPED}",
+        ),
     ],
 )
 def test_commas_that_are_not_surplus_arguments_are_accepted(sql: str, rendering: str) -> None:
@@ -712,10 +717,26 @@ def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
             "interval $$1.5$$ hour",
             id="current_timestamp-with-a-dotless-i",
         ),
+        # A json type's modifier never reaches the tree.
+        pytest.param(
+            "select tag::json((interval '1.5 hour')), interval $$1.5$$ hour "
+            "from marts.mart_threat_tags",
+            id="json",
+        ),
+        pytest.param("select 1::numeric('x')", id="string-that-is-no-integer"),
+        pytest.param("select 1::numeric((1 + 2))", id="parenthesized-sum"),
     ],
 )
 def test_type_modifier_that_is_not_integers_is_refused(sql: str) -> None:
     assert _reason(sql) == "type modifier must be integer literals"
+
+
+@pytest.mark.parametrize("modifier", ["(3)", "'3'", "('3')", "10, (2)"])
+def test_quoted_or_parenthesized_integer_modifier_is_accepted(modifier: str) -> None:
+    # Postgres reads each as the integer.
+    assert _accepted(f"select 1::numeric({modifier})").sql == (
+        f"SELECT CAST(1 AS DECIMAL({modifier})) {_CAPPED}"
+    )
 
 
 @pytest.mark.parametrize(
@@ -733,6 +754,7 @@ def test_type_modifier_that_is_not_integers_is_refused(sql: str) -> None:
         ),
         # Postgres 15 and later reject a number run into a word.
         pytest.param("select 'é', 2days", "2days", id="number-run-into-a-word"),
+        pytest.param("select .5_0", ".5_0", id="underscore-with-no-leading-digit"),
     ],
 )
 def test_number_that_is_not_plain_decimal_is_refused(sql: str, number: str) -> None:
@@ -1309,6 +1331,32 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
             "'created::timestamp with t\N{LATIN SMALL LETTER DOTLESS I}me zone day'",
             id="field-word-after-a-four-word-type-with-a-dotless-i",
         ),
+        # The same after the type's modifier.
+        pytest.param(
+            "select 2::numeric(10, 2) day",
+            "rendering changes an interval literal: '2::numeric(10, 2) day'",
+            id="field-word-after-a-modifier",
+        ),
+        pytest.param(
+            "select now() - interval '1' day + 2::numeric(10, 2) day",
+            "rendering changes an interval literal: '2::numeric(10, 2) day'",
+            id="field-word-after-a-modifier-beside-an-interval",
+        ),
+        pytest.param(
+            "select current_date - 2::numeric(10, 2) day",
+            "rendering changes an interval literal: '2::numeric(10, 2) day'",
+            id="field-word-after-a-modifier-and-a-date",
+        ),
+        pytest.param(
+            "select created + 2::numeric(10, 2) hour from marts.mart_top_pulses",
+            "rendering changes an interval literal: '2::numeric(10, 2) hour'",
+            id="field-word-after-a-modifier-hour",
+        ),
+        pytest.param(
+            "select created::timestamp(3) day from marts.mart_top_pulses",
+            "rendering changes an interval literal: 'created::timestamp(3) day'",
+            id="field-word-after-a-precision",
+        ),
         pytest.param(
             "select interval $$1$$ day",
             "rendering changes an interval literal: '1 day'",
@@ -1494,6 +1542,26 @@ def test_to_char_format_that_is_not_one_string_literal_is_refused(sql: str) -> N
             "select cast(2 as int) day",
             f"SELECT CAST(2 AS INT) AS day {_CAPPED}",
             id="field-word-after-a-parenthesis",
+        ),
+        pytest.param(
+            "select 2::numeric(10, 2) as day",
+            f"SELECT CAST(2 AS DECIMAL(10, 2)) AS day {_CAPPED}",
+            id="modifier-as-field-word",
+        ),
+        pytest.param(
+            "select 2::numeric(10, 2) days",
+            f"SELECT CAST(2 AS DECIMAL(10, 2)) AS days {_CAPPED}",
+            id="label-after-a-modifier",
+        ),
+        pytest.param(
+            'select 2::numeric(10, 2) "day"',
+            f'SELECT CAST(2 AS DECIMAL(10, 2)) AS "day" {_CAPPED}',
+            id="quoted-label-after-a-modifier",
+        ),
+        pytest.param(
+            "select created::timestamp(3) with time zone from marts.mart_top_pulses",
+            f"SELECT CAST(created AS TIMESTAMPTZ(3)) FROM marts.mart_top_pulses {_CAPPED}",
+            id="four-word-type-with-a-precision",
         ),
         # With a dotless i it is no field word, so Postgres takes it as a label.
         pytest.param(
