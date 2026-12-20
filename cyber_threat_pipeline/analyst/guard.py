@@ -36,7 +36,10 @@ The rules, in order:
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit
    or a limit that isn't an integer literal becomes ``ROW_CAP + 1``. FETCH
-   with WITH TIES or PERCENT is refused, since neither keeps a row cap. The
+   with WITH TIES or PERCENT is refused, since neither keeps a row cap. A
+   count that is replaced may not hold an interval or to_char literal: the
+   replacement drops it from the rendering, so rule 9 would count it on the
+   text side only, where it cancels one only the rendering has. The
    rendering is then parsed again, must pass rules 1-7 again, and must render
    to the same text. sqlglot rewrites some constructs as it writes them (it
    writes the malformed number ``.100.0`` as ``0.100.0``, which reads again
@@ -481,9 +484,11 @@ def _render(tree: exp.Expr, tables: list[exp.Table]) -> str:
         count = limit.args.get("count")
         # FETCH FIRST ROW ONLY, with no count, is one row.
         if count is not None and not _within_cap(count):
+            _check_replaced(count)
             limit.set("count", cap)
     elif isinstance(limit, exp.Limit):
         if not _within_cap(limit.expression):
+            _check_replaced(limit.expression)
             limit.set("expression", cap)
     else:
         tree.set("limit", exp.Limit(expression=cap))
@@ -497,6 +502,12 @@ def _within_cap(count: exp.Expr) -> bool:
         and _INTEGER.fullmatch(count.this) is not None
         and int(count.this) <= ROW_CAP + 1
     )
+
+
+def _check_replaced(count: exp.Expr) -> None:
+    """Rule 8: a count the cap replaces holds no literal that rule 9 compares."""
+    if count.find(exp.Interval, exp.TimeToStr) is not None:
+        raise _Refused("outer limit holds an interval or to_char literal")
 
 
 def _check_stable(rendering: str) -> None:

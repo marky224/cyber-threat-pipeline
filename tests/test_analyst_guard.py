@@ -955,6 +955,59 @@ def test_literal_the_rendering_changes_is_refused(sql: str, reason: str) -> None
 @pytest.mark.parametrize(
     "sql",
     [
+        # Rule 8 replaces each of these counts, so a literal inside one is in the
+        # model's text only and would cancel the one only the rendering has:
+        # Postgres reads interval $$1.5$$ hour as 1 hour, the rendering as 1:30.
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "limit (extract(epoch from interval '1.5 hour'))::int",
+            id="fraction-after-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            'select now() - interval $$1$$ "day" from marts.mart_top_pulses '
+            "limit extract(day from interval '1 day')::int",
+            id="quoted-field-word",
+        ),
+        pytest.param(
+            "select now() - interval '7' days, interval $$7$$ from marts.mart_top_pulses "
+            "limit (extract(epoch from interval '7 days'))::int",
+            id="plural-unit-read-as-a-label",
+        ),
+        pytest.param(
+            "select count(*) from marts.mart_top_pulses "
+            "where created > now() - interval '1' day '12' hours "
+            "limit (extract(epoch from interval '12 hours'))::int",
+            id="juxtaposed-interval-with-a-plural-unit",
+        ),
+        pytest.param(
+            "select now() - interval $$36 hours$$ day "
+            "limit (extract(epoch from interval '36 hours day'))::int",
+            id="units-then-day-in-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select now() - interval ('36 hours') day "
+            "limit (extract(epoch from interval '36 hours day'))::int",
+            id="units-then-day-in-a-parenthesized-interval",
+        ),
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "fetch first (extract(epoch from interval '1.5 hour')::int) rows only",
+            id="fetch-count",
+        ),
+        pytest.param(
+            "select to_char(created, 'YYYY') from marts.mart_top_pulses "
+            "limit length(to_char(current_date, 'YYYY'))",
+            id="to_char-format",
+        ),
+    ],
+)
+def test_replaced_outer_limit_that_holds_a_literal_is_refused(sql: str) -> None:
+    assert _reason(sql) == "outer limit holds an interval or to_char literal"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         # sqlglot converts a string anywhere in the format argument ('%Y' to 'YYYY'),
         # which the token check can't see once the string is nested.
         pytest.param("select to_char(current_date, ('%Y'))", id="parenthesized"),
