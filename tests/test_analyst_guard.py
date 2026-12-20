@@ -788,6 +788,44 @@ def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
             "select regexp_like(tag, 'a' || 'b')::text from marts.mart_threat_tags",
             id="pattern-before-a-cast",
         ),
+        # Each other operator the check reads, once, in a place sqlglot parses it:
+        # tighter ones after the call, same-level ones in the pattern or before the
+        # call, and looser ones in the first argument. Postgres rejects each text (a
+        # boolean where it takes a number, text or a JSON key), so these pin the
+        # check's operator sets, not a rendering that would run. (&, |, #, #>, #>>,
+        # @>, <@ and && never get here: their nodes aren't on the allow-list.)
+        *(
+            pytest.param(
+                f"select {call} from marts.mart_threat_tags, marts.brief_input",
+                id=f"operator-{name}",
+            )
+            for name, call in (
+                ("minus-after", "regexp_like(tag, 'a') - 2"),
+                ("divide-after", "regexp_like(tag, 'a') / 2"),
+                ("modulo-after", "regexp_like(tag, 'a') % 2"),
+                ("power-after", "regexp_like(tag, 'a') ^ 2"),
+                ("match-in-the-pattern", "regexp_like(tag, 'a' ~ 'b')"),
+                ("case-blind-match-in-the-pattern", "regexp_like(tag, 'a' ~* 'b')"),
+                ("json-arrow-before", "top_types -> regexp_like(tag, 'a')"),
+                ("json-text-arrow-before", "top_types ->> regexp_like(tag, 'a')"),
+                ("not-equal-in-the-subject", "regexp_like(tag <> 'x', 'a')"),
+                ("less-in-the-subject", "regexp_like(tag < 'x', 'a')"),
+                ("greater-in-the-subject", "regexp_like(tag > 'x', 'a')"),
+                ("at-most-in-the-subject", "regexp_like(tag <= 'x', 'a')"),
+                ("at-least-in-the-subject", "regexp_like(tag >= 'x', 'a')"),
+                ("like-in-the-subject", "regexp_like(tag like 'x', 'a')"),
+                ("ilike-in-the-subject", "regexp_like(tag ilike 'x', 'a')"),
+                ("in-in-the-subject", "regexp_like(tag in ('x'), 'a')"),
+                # sqlglot reads BETWEEN without AND before a parenthesis.
+                ("between-in-the-subject", "regexp_like(pulse_count between 1 (5), 'a')"),
+                ("is-in-the-subject", "regexp_like(tag is null, 'a')"),
+                ("isnull-in-the-subject", "regexp_like(tag isnull, 'a')"),
+                ("notnull-in-the-subject", "regexp_like(tag notnull, 'a')"),
+                ("not-in-the-subject", "regexp_like(not tag, 'a')"),
+                ("and-in-the-subject", "regexp_like(tag and true, 'a')"),
+                ("or-in-the-subject", "regexp_like(tag or true, 'a')"),
+            )
+        ),
     ],
 )
 def test_regexp_like_the_rendering_regroups_is_refused(sql: str) -> None:
