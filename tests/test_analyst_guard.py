@@ -699,6 +699,75 @@ def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
 @pytest.mark.parametrize(
     "sql",
     [
+        pytest.param("select * from (from raw.pulses values (1)) t(a)", id="table"),
+        pytest.param("from raw.pulses values (1)", id="whole-query"),
+        pytest.param("select * from (from pg_shadow values (1)) t(a)", id="catalog-table"),
+        pytest.param(
+            "select * from (from (select interval '1.5 hour') x values (1)) t(a), "
+            "(select interval $$1.5$$ hour) s",
+            id="interval",
+        ),
+        pytest.param("select 1 union all from raw.pulses values (1)", id="after-union-all"),
+        pytest.param("with x as (from raw.pulses values (1)) select * from x", id="in-a-cte"),
+        pytest.param("from values (1) values (2)", id="values-twice"),
+        # sqlglot reads the query there with no parentheses of its own too.
+        pytest.param("select * from from raw.pulses values (1)", id="after-from"),
+        pytest.param(
+            "select * from marts.mart_threat_tags t join from raw.pulses values (1) on true",
+            id="after-join",
+        ),
+        pytest.param("select greatest(1, from raw.pulses values (1))", id="as-an-argument"),
+        pytest.param(
+            "select interval $$1.5$$ hour, * "
+            "from from (select interval '1.5 hour') x (select tag from marts.mart_threat_tags) t",
+            id="interval-after-from",
+        ),
+        # The same before a parenthesized query and before TABLE.
+        pytest.param(
+            "select * from (from raw.pulses t (select 1)) x", id="before-a-parenthesized-query"
+        ),
+        pytest.param("from raw.pulses t table marts.mart_threat_tags", id="before-table"),
+        pytest.param(
+            "with x as (select 1) from raw.pulses t table marts.mart_threat_tags",
+            id="before-table-after-with",
+        ),
+    ],
+)
+def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
+    assert _reason(sql) == "rendering drops a FROM clause"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        ("values (1)", f"VALUES (1) {_CAPPED}"),
+        ("select * from (values (1)) t(a)", f"SELECT * FROM (VALUES (1)) AS t(a) {_CAPPED}"),
+        (
+            "select * from (values (1, 'a'), (2, 'b')) as t(a, b)",
+            f"SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(a, b) {_CAPPED}",
+        ),
+        # These FROMs start no query.
+        (
+            "select trim(from 'a' || (select 'b'))",
+            f"SELECT TRIM('a' || (SELECT 'b')) {_CAPPED}",
+        ),
+        (
+            "select extract(epoch from now() - (select now()))",
+            f"SELECT EXTRACT(EPOCH FROM CURRENT_TIMESTAMP - (SELECT CURRENT_TIMESTAMP)) {_CAPPED}",
+        ),
+        (
+            "select 1 as union from marts.mart_threat_tags where tag in (select 'a')",
+            f"SELECT 1 AS union FROM marts.mart_threat_tags WHERE tag IN (SELECT 'a') {_CAPPED}",
+        ),
+    ],
+)
+def test_from_clause_that_the_rendering_keeps_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         # sqlglot reads 10 ::interval '1.5 hour' as a size and its unit.
         pytest.param(
             "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "

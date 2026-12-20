@@ -14,7 +14,10 @@ The rules, in order:
 2. One statement: at most one ``;``, and only as the last token, counted on
    sqlglot's own tokens, so a ``;`` inside a string or a comment doesn't count.
 3. The statement, and every CTE body, is a query: SELECT, UNION, INTERSECT,
-   EXCEPT or VALUES, with or without WITH.
+   EXCEPT or VALUES, with or without WITH. No query, at any depth, has a FROM
+   before its VALUES, TABLE or parenthesized query, read from the text's
+   tokens: Postgres rejects it, while sqlglot drops the FROM, with any literal
+   in it, so no later rule sees the tables it names.
 4. Every node's class must be on an allow-list, so writes, DDL, SELECT INTO,
    row locks and every other statement are refused by absence. E'' and U&''
    strings are refused by name: sqlglot writes E-strings back without escaping
@@ -379,6 +382,11 @@ _OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
 _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
 _AFTER_NAME = _OPENING | {TokenType.DOT}
 _KEYWORDS = frozenset({TokenType.FROM, TokenType.FOR})
+_QUERY_STARTS = frozenset(
+    {TokenType.SELECT, TokenType.WITH, TokenType.VALUES, TokenType.TABLE, TokenType.FROM}
+)
+_TABLE_STARTS = frozenset({TokenType.FROM, TokenType.COMMA, TokenType.JOIN, TokenType.LATERAL})
+_SET_OPERATORS = frozenset({TokenType.UNION, TokenType.INTERSECT, TokenType.EXCEPT})
 
 _MODIFIER = "type modifier must be integer literals"
 
@@ -534,8 +542,9 @@ def _integer_modifier(node: exp.Expr) -> bool:
 
 
 def _check_written(text: str, tree: exp.Expr) -> None:
-    """Rules 4-6 on the text's tokens: what sqlglot drops or rewrites as it parses."""
+    """Rules 3-6 on the text's tokens: what sqlglot drops or rewrites as it parses."""
     tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
+    _check_leading_from(tokens)
     # round(a, b, c) in WITH round(a, b, c) AS (...), or after a table, is an alias
     # with its columns, not a call.
     aliases = {
@@ -560,6 +569,47 @@ def _check_written(text: str, tree: exp.Expr) -> None:
             and token.start not in aliases
         ):
             _check_call(token, _arguments(tokens, i + 1))
+
+
+def _check_leading_from(tokens: list[Token]) -> None:
+    """Rule 3: no query has a FROM before its VALUES, TABLE or parenthesized query."""
+    # For each open parenthesis, the keyword its query starts with: None while a
+    # query can still start there, and NULL where none can.
+    heads: list[TokenType | None] = [None]
+    for i, token in enumerate(tokens):
+        kind = token.token_type
+        before = tokens[i - 1].token_type if i > 0 else None
+        if (
+            heads[-1] is TokenType.FROM
+            and before not in _TABLE_STARTS
+            and kind is not TokenType.SELECT
+            and _starts_query(tokens, i)
+        ):
+            raise _Refused("rendering drops a FROM clause")
+        if kind in _SET_OPERATORS and before not in (TokenType.ALIAS, TokenType.STAR):
+            heads[-1] = None
+        elif kind is TokenType.SELECT or (
+            kind in _QUERY_STARTS and heads[-1] in (None, TokenType.WITH)
+        ):
+            heads[-1] = kind
+        elif kind is TokenType.FROM and heads[-1] is TokenType.SELECT:
+            heads[-1] = TokenType.NULL
+        elif kind is TokenType.FROM and before in _TABLE_STARTS:
+            # A query with no parentheses of its own, where a table or an argument goes.
+            heads[-1] = kind
+        elif before is TokenType.L_PAREN:
+            heads[-1] = TokenType.NULL
+        if kind is TokenType.L_PAREN:
+            # trim(from x) is a call.
+            heads.append(TokenType.NULL if i > 0 and _read(tokens[i - 1]) == "trim" else None)
+        elif kind is TokenType.R_PAREN:
+            heads.pop()
+
+
+def _starts_query(tokens: list[Token], i: int) -> bool:
+    while i < len(tokens) and tokens[i].token_type is TokenType.L_PAREN:
+        i += 1
+    return i < len(tokens) and tokens[i].token_type in _QUERY_STARTS
 
 
 def _check_call(function: Token, arguments: list[list[Token]]) -> None:
