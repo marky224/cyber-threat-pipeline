@@ -25,7 +25,14 @@ The rules, in order:
    (``select 1 where true, from raw.pulses r (select 1) u`` keeps only the
    parenthesized query). A word after AS or a dot is a name there
    (``t.union``, ``1 as from``), and so is ``apply`` alone; the FROM of
-   IS [NOT] DISTINCT FROM is an operator.
+   IS [NOT] DISTINCT FROM is an operator. Read the same way, a comma right
+   before WHERE, GROUP BY, HAVING, WINDOW, ORDER BY, LIMIT, OFFSET, FETCH,
+   UNION, EXCEPT or INTERSECT is refused, and so is a LIMIT, OFFSET or FETCH
+   with no count after it (a comma, a ``)``, the last ``;`` or the end of the
+   text): Postgres takes neither, while sqlglot drops the comma or supplies
+   the count and attaches the clause to what came before
+   (``values ('a'), where ('b')`` becomes ``VALUES ('a') WHERE ('b')``, and
+   ``values ('a'), ('b') fetch`` returns one row).
    The pipe operator ``|>`` is refused: Postgres has none, and sqlglot folds
    the query before it into a CTE and drops what the pipe's SELECT reads.
 4. Every node's class must be on an allow-list, so writes, DDL, SELECT INTO,
@@ -150,6 +157,7 @@ import re
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass
+from itertools import pairwise
 
 import sqlglot
 from sqlglot import exp
@@ -435,6 +443,26 @@ _SET_OPERATORS = frozenset({TokenType.UNION, TokenType.INTERSECT, TokenType.EXCE
 _NAME_MARKERS = frozenset({TokenType.ALIAS, TokenType.DOT})
 # What can follow one and is no name: WITH x AS (...), t.*.
 _AFTER_MARKER = _OPENING | {TokenType.STAR}
+# Clause words Postgres never takes right after a comma (a comma then FROM is rule 3's
+# own case), and the ones that need a count after them.
+_CLAUSE_WORDS = frozenset(
+    {
+        TokenType.WHERE,
+        TokenType.GROUP_BY,
+        TokenType.HAVING,
+        TokenType.WINDOW,
+        TokenType.ORDER_BY,
+        TokenType.LIMIT,
+        TokenType.OFFSET,
+        TokenType.FETCH,
+        TokenType.UNION,
+        TokenType.EXCEPT,
+        TokenType.INTERSECT,
+    }
+)
+_COUNTED = frozenset({TokenType.LIMIT, TokenType.OFFSET, TokenType.FETCH})
+# What ends a count that isn't there: a comma, a closing parenthesis, the last ;.
+_NO_COUNT = frozenset({TokenType.COMMA, TokenType.R_PAREN, TokenType.SEMICOLON})
 
 # Operators by how Postgres binds them against ~, regexp_like's rendering: tighter,
 # at the same level (left to right), and looser. Unary minus binds tighter too.
@@ -644,7 +672,9 @@ def _integer_modifier(node: exp.Expr) -> bool:
 def _check_written(text: str, tree: exp.Expr) -> None:
     """Rules 3-6 on the text's tokens: what sqlglot drops or rewrites as it parses."""
     tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
-    _check_leading_from(tokens)
+    kinds = _clause_kinds(tokens)
+    _check_leading_from(tokens, kinds)
+    _check_clause_words(kinds)
     # round(a, b, c) in WITH round(a, b, c) AS (...), or after a table, is an alias
     # with its columns, not a call.
     aliases = {
@@ -676,9 +706,8 @@ def _check_written(text: str, tree: exp.Expr) -> None:
                 _check_regexp_grouping(tokens, i, arguments)
 
 
-def _check_leading_from(tokens: list[Token]) -> None:
+def _check_leading_from(tokens: list[Token], kinds: list[TokenType]) -> None:
     """Rule 3: no query, at any depth, starts with FROM."""
-    kinds = _clause_kinds(tokens)
     # For each open parenthesis, what its query has started with: None while a
     # query can still start there, NULL where none can.
     heads: list[TokenType | None] = [None]
@@ -705,6 +734,21 @@ def _check_leading_from(tokens: list[Token]) -> None:
             heads.append(TokenType.NULL if i > 0 and _read(tokens[i - 1]) == "trim" else None)
         elif kind is TokenType.R_PAREN:
             heads.pop()
+
+
+def _check_clause_words(kinds: list[TokenType]) -> None:
+    """Rule 3: no comma before a clause word, and no LIMIT, OFFSET or FETCH without a count.
+
+    Postgres takes neither; sqlglot drops the comma, or reads the word as a label or
+    supplies the count, and attaches what follows to the query before it.
+    """
+    for before, kind in pairwise(kinds):
+        if before is TokenType.COMMA and kind in _CLAUSE_WORDS:
+            raise _Refused("comma before a clause word")
+        if before in _COUNTED and kind in _NO_COUNT:
+            raise _Refused("LIMIT, OFFSET or FETCH without a count")
+    if kinds and kinds[-1] in _COUNTED:
+        raise _Refused("LIMIT, OFFSET or FETCH without a count")
 
 
 def _clause_kinds(tokens: list[Token]) -> list[TokenType]:

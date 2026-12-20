@@ -1070,6 +1070,146 @@ def test_pipe_operator_is_refused(sql: str) -> None:
     assert _reason(sql) == "the pipe operator |> is not allowed"
 
 
+_FRESHNESS = (
+    "select b.bucket as freshness_bucket, coalesce(f.indicator_count, 0) as indicator_count "
+    "from (values {rows}) as b(bucket) left join marts.mart_indicator_freshness f "
+    "on f.freshness_bucket = b.bucket and f.type = 'IPv4'"
+)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Postgres takes no clause word right after a comma; sqlglot drops the comma
+        # and attaches the clause to what came before (VALUES ... WHERE ('c')).
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d'), where ('active_gt_30d')"
+            ),
+            id="where-in-a-values-list",
+        ),
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d'), fetch ('active_gt_30d')"
+            ),
+            id="fetch-in-a-values-list",
+        ),
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d'), having ('active_gt_30d')"
+            ),
+            id="having-in-a-values-list",
+        ),
+        pytest.param(
+            "select b.bucket from (values ('a'), ('b'), where ('c')) as b(bucket)",
+            id="where-in-a-short-values-list",
+        ),
+        pytest.param("values (1), where (2)", id="where-in-a-values-statement"),
+        # Each clause word sqlglot reads there.
+        *(
+            pytest.param(
+                f"select 1 as a from marts.mart_threat_tags, {clause}",
+                id=f"before-{clause.split()[0]}",
+            )
+            for clause in (
+                "where true",
+                "group by 1",
+                "having true",
+                "order by 1",
+                "fetch first 1 rows only",
+                "union select 2",
+                "except select 2",
+                "intersect select 2",
+            )
+        ),
+    ],
+)
+def test_comma_before_a_clause_word_is_refused(sql: str) -> None:
+    assert _reason(sql) == "comma before a clause word"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot supplies the count (FETCH FIRST ROWS ONLY keeps one row) or drops the
+        # comma after the word (LIMIT ('b')); Postgres rejects each text.
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d'), ('active_gt_30d') fetch "
+            ),
+            id="fetch-ending-a-values-list",
+        ),
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d') limit , ('active_gt_30d')"
+            ),
+            id="limit-before-a-comma-in-a-values-list",
+        ),
+        pytest.param(
+            "select b.bucket from (values ('a'), ('b') fetch ) as b(bucket)",
+            id="fetch-ending-a-short-values-list",
+        ),
+        pytest.param(
+            "select b.bucket from (values ('a') limit , ('b')) as b(bucket)",
+            id="limit-before-a-comma-in-a-short-values-list",
+        ),
+        pytest.param(
+            "select * from (values (1), (2) limit , (3)) v(a)", id="limit-before-a-third-row"
+        ),
+        pytest.param("values (1) fetch", id="fetch-ending-a-values-statement"),
+        # sqlglot reads a LIMIT or OFFSET with nothing after it as a column label.
+        pytest.param("select 1 limit", id="limit-at-the-end"),
+        pytest.param("select 1 offset", id="offset-at-the-end"),
+        pytest.param("select 1 fetch;", id="fetch-before-the-semicolon"),
+        pytest.param("select (select 1 offset) as x", id="offset-before-a-parenthesis"),
+        pytest.param("select tag from marts.mart_threat_tags limit , 5", id="limit-before-a-comma"),
+    ],
+)
+def test_limit_offset_or_fetch_without_a_count_is_refused(sql: str) -> None:
+    assert _reason(sql) == "LIMIT, OFFSET or FETCH without a count"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        # A VALUES list takes ORDER BY, LIMIT, OFFSET and FETCH FIRST, and a clause
+        # word after AS or a dot is a name.
+        pytest.param(
+            "values (1), (2) order by 1 limit 1 offset 0",
+            "VALUES (1), (2) ORDER BY 1 LIMIT 1 OFFSET 0",
+            id="values-with-order-by-limit-and-offset",
+        ),
+        pytest.param(
+            "values (1), (2) fetch first 1 rows only",
+            "VALUES (1), (2) FETCH FIRST 1 ROWS ONLY",
+            id="values-with-fetch-first",
+        ),
+        pytest.param(
+            "select b.x from (values (1), (2) order by 1 limit 1) as b(x)",
+            f"SELECT b.x FROM (VALUES (1), (2) ORDER BY 1 LIMIT 1) AS b(x) {_CAPPED}",
+            id="values-subquery-with-order-by-and-limit",
+        ),
+        pytest.param(
+            "select a, b from (values (1, 2)) v(a, b) order by a, b limit 1 offset 0",
+            "SELECT a, b FROM (VALUES (1, 2)) AS v(a, b) ORDER BY a, b LIMIT 1 OFFSET 0",
+            id="order-by-two-columns-limit-and-offset",
+        ),
+        pytest.param(
+            "select 1 as limit, 2 as offset",
+            f"SELECT 1 AS limit, 2 AS offset {_CAPPED}",
+            id="clause-words-as-labels",
+        ),
+        pytest.param(
+            "select t.order, t.fetch from (select 1 as order, 2 as fetch) t",
+            f"SELECT t.order, t.fetch FROM (SELECT 1 AS order, 2 AS fetch) AS t {_CAPPED}",
+            id="clause-words-after-a-dot",
+        ),
+    ],
+)
+def test_clause_word_where_postgres_takes_it_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
 @pytest.mark.parametrize(
     "sql",
     [
