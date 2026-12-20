@@ -870,6 +870,21 @@ def test_from_clause_that_the_rendering_keeps_is_accepted(sql: str, rendering: s
 @pytest.mark.parametrize(
     "sql",
     [
+        # Postgres has no pipe operator; sqlglot folds the query before it into a CTE
+        # and drops what the pipe's SELECT reads.
+        pytest.param(
+            "select tag from marts.mart_threat_tags |> select 1 from raw.pulses", id="select"
+        ),
+        pytest.param("select tag from marts.mart_threat_tags |> where tag = 'a'", id="where"),
+    ],
+)
+def test_pipe_operator_is_refused(sql: str) -> None:
+    assert _reason(sql) == "the pipe operator |> is not allowed"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         # sqlglot reads 10 ::interval '1.5 hour' as a size and its unit.
         pytest.param(
             "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "

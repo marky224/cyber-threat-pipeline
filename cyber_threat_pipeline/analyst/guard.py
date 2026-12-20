@@ -22,6 +22,8 @@ The rules, in order:
    OUTER or CROSS APPLY, or a comma outside a select list. A word after AS or a
    dot is a name there (``t.union``, ``1 as from``), and so is ``apply`` alone;
    the FROM of IS [NOT] DISTINCT FROM is an operator.
+   The pipe operator ``|>`` is refused: Postgres has none, and sqlglot folds
+   the query before it into a CTE and drops what the pipe's SELECT reads.
 4. Every node's class must be on an allow-list, so writes, DDL, SELECT INTO,
    row locks and every other statement are refused by absence. E'' and U&''
    strings are refused by name: sqlglot writes E-strings back without escaping
@@ -562,6 +564,8 @@ def _check_written(text: str, tree: exp.Expr) -> None:
         if alias.this is not None and alias.args.get("columns")
     }
     for i, token in enumerate(tokens):
+        if token.token_type is TokenType.PIPE_GT:
+            raise _Refused("the pipe operator |> is not allowed")
         written = text[token.start : token.end + 1]
         if _INTEGER.match(written):
             # 0o17 is two tokens, 0 and o17: take the rest of the word too.
