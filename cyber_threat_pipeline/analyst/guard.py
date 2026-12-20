@@ -54,7 +54,10 @@ The rules, in order:
    looser one, or a call next to a tighter operator (a subscript too) or right
    of one at ``~``'s level (``'x' || regexp_like(tag, 'a')`` would run as
    ``('x' || tag) ~ 'a'``).
-   Parentheses around the argument or the call keep it. A date_part or
+   Parentheses around the argument or the call keep it, and so does a ``::``
+   cast right after the call, which binds first: sqlglot writes
+   ``CAST(a ~ p AS T)``, so ``1 + regexp_like(tag, 'a')::int`` groups as
+   written. A date_part or
    EXTRACT unit that sqlglot reads from a string or a word must be one plain
    word (letters and underscores): sqlglot has written such a unit back as
    bare SQL (30.21.0 did for date_part's string, and 30.40.0 still does for a
@@ -731,9 +734,16 @@ def _check_regexp_grouping(tokens: list[Token], i: int, arguments: list[list[Tok
     before = tokens[i - 1].token_type if i > 0 else None
     after = tokens[end + 1].token_type if end + 1 < len(tokens) else None
     if (
-        before in _TIGHTER | _SAME_LEVEL
-        # A subscript after the call binds tighter too.
-        or after in _TIGHTER | {TokenType.L_BRACKET}
+        # A :: cast right after the call binds first, and sqlglot writes it
+        # CAST(a ~ p AS T), which groups as the text does.
+        (
+            after is not TokenType.DCOLON
+            and (
+                before in _TIGHTER | _SAME_LEVEL
+                # A subscript after the call binds tighter too.
+                or after in _TIGHTER | {TokenType.L_BRACKET}
+            )
+        )
         or (arguments and _top_level(arguments[0]) & _LOOSER)
         or (len(arguments) > 1 and _top_level(arguments[1]) & (_SAME_LEVEL | _LOOSER))
     ):

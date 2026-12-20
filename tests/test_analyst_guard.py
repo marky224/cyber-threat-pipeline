@@ -782,6 +782,12 @@ def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
             "select regexp_like(tag, 'a' = 'b') from marts.mart_threat_tags",
             id="pattern-with-a-looser-operator",
         ),
+        # A cast after the call keeps the call's grouping, not its pattern's:
+        # CAST(tag ~ 'a' || 'b' AS TEXT).
+        pytest.param(
+            "select regexp_like(tag, 'a' || 'b')::text from marts.mart_threat_tags",
+            id="pattern-before-a-cast",
+        ),
     ],
 )
 def test_regexp_like_the_rendering_regroups_is_refused(sql: str) -> None:
@@ -808,6 +814,17 @@ def test_regexp_like_the_rendering_regroups_is_refused(sql: str) -> None:
         ("regexp_like(tag, coalesce(tag, 'a' || 'b'))", "tag ~ COALESCE(tag, 'a' || 'b')"),
         # + binds tighter than ~, in Postgres as in the rendering.
         ("regexp_like(tag, tag + 1)", "tag ~ tag + 1"),
+        # A :: cast right after the call binds before any operator next to it, and
+        # sqlglot writes it CAST(tag ~ 'a' AS T).
+        ("sum(1 + regexp_like(tag, 'a')::int)", "SUM(1 + CAST(tag ~ 'a' AS INT))"),
+        (
+            "regexp_like(tag, 'a')::int + regexp_like(tag, 'b')::int",
+            "CAST(tag ~ 'a' AS INT) + CAST(tag ~ 'b' AS INT)",
+        ),
+        ("'x' || regexp_like(tag, 'a')::text", "'x' || CAST(tag ~ 'a' AS TEXT)"),
+        ("100 - regexp_like(tag, 'a')::int", "100 - CAST(tag ~ 'a' AS INT)"),
+        ("2 * regexp_like(tag, 'a')::int", "2 * CAST(tag ~ 'a' AS INT)"),
+        ("-regexp_like(tag, 'a')::int", "-CAST(tag ~ 'a' AS INT)"),
     ],
     ids=[
         "concatenated-subject",
@@ -821,6 +838,12 @@ def test_regexp_like_the_rendering_regroups_is_refused(sql: str) -> None:
         "case-pattern",
         "call-pattern",
         "pattern-with-a-tighter-operator",
+        "cast-right-of-a-tighter-operator-in-a-call",
+        "cast-on-both-sides-of-a-tighter-operator",
+        "cast-right-of-a-concatenation",
+        "cast-right-of-a-minus",
+        "cast-right-of-a-times",
+        "cast-after-a-unary-minus",
     ],
 )
 def test_regexp_like_the_rendering_groups_alike_is_accepted(call: str, rendering: str) -> None:
