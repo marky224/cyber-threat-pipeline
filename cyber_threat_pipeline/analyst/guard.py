@@ -43,7 +43,14 @@ The rules, in order:
    either. Names in the tokens are read as sqlglot looks them up, upper-cased:
    ``ltrim`` with a dotless i is LTRIM to it. ``regexp_like``'s flag must be one
    string of the letters i and c, the only flags sqlglot keeps (as ``~*`` or
-   ``~``); it drops any other. A date_part or
+   ``~``); it drops any other. sqlglot writes ``regexp_like(a, p)`` as
+   ``a ~ p`` with no parentheses, and Postgres reads ``~`` at the level of
+   ``||`` and below ``+``, so a call is refused where that would regroup: a
+   pattern holding ``||`` or a looser operator, a first argument holding a
+   looser one, or a call next to a tighter operator (a subscript too) or right
+   of one at ``~``'s level (``'x' || regexp_like(tag, 'a')`` would run as
+   ``('x' || tag) ~ 'a'``).
+   Parentheses around the argument or the call keep it. A date_part or
    EXTRACT unit that sqlglot reads from a string or a word must be one plain
    word (letters and underscores): sqlglot has written such a unit back as
    bare SQL (30.21.0 did for date_part's string, and 30.40.0 still does for a
@@ -401,6 +408,56 @@ _NAME_MARKERS = frozenset({TokenType.ALIAS, TokenType.DOT})
 # What can follow one and is no name: WITH x AS (...), t.*.
 _AFTER_MARKER = _OPENING | {TokenType.STAR}
 
+# Operators by how Postgres binds them against ~, regexp_like's rendering: tighter,
+# at the same level (left to right), and looser. Unary minus binds tighter too.
+_TIGHTER = frozenset(
+    {
+        TokenType.PLUS,
+        TokenType.DASH,
+        TokenType.STAR,
+        TokenType.SLASH,
+        TokenType.MOD,
+        TokenType.CARET,
+    }
+)
+_SAME_LEVEL = frozenset(
+    {
+        TokenType.DPIPE,
+        TokenType.RLIKE,
+        TokenType.IRLIKE,
+        TokenType.ARROW,
+        TokenType.DARROW,
+        TokenType.HASH_ARROW,
+        TokenType.DHASH_ARROW,
+        TokenType.AT_GT,
+        TokenType.LT_AT,
+        TokenType.AMP,
+        TokenType.PIPE,
+        TokenType.HASH,
+        TokenType.DAMP,
+    }
+)
+_LOOSER = frozenset(
+    {
+        TokenType.EQ,
+        TokenType.NEQ,
+        TokenType.LT,
+        TokenType.GT,
+        TokenType.LTE,
+        TokenType.GTE,
+        TokenType.LIKE,
+        TokenType.ILIKE,
+        TokenType.IN,
+        TokenType.BETWEEN,
+        TokenType.IS,
+        TokenType.ISNULL,
+        TokenType.NOTNULL,
+        TokenType.NOT,
+        TokenType.AND,
+        TokenType.OR,
+    }
+)
+_REGEXP_CALLS = frozenset({"regexp_like", "regexp_i_like"})
 
 _MODIFIER = "type modifier must be integer literals"
 
@@ -584,7 +641,10 @@ def _check_written(text: str, tree: exp.Expr) -> None:
             and tokens[i + 1].token_type is TokenType.L_PAREN
             and token.start not in aliases
         ):
-            _check_call(token, _arguments(tokens, i + 1))
+            arguments = _arguments(tokens, i + 1)
+            _check_call(token, arguments)
+            if _read(token) in _REGEXP_CALLS:
+                _check_regexp_grouping(tokens, i, arguments)
 
 
 def _check_leading_from(tokens: list[Token]) -> None:
@@ -639,6 +699,45 @@ def _clause_kinds(tokens: list[Token]) -> list[TokenType]:
         )
         kinds.append(TokenType.VAR if name or operator else kind)
     return kinds
+
+
+def _check_regexp_grouping(tokens: list[Token], i: int, arguments: list[list[Token]]) -> None:
+    """Rule 5: regexp_like's rendering, ``a ~ p``, groups as the call at ``i`` does."""
+    end = _closing(tokens, i + 1)
+    before = tokens[i - 1].token_type if i > 0 else None
+    after = tokens[end + 1].token_type if end + 1 < len(tokens) else None
+    if (
+        before in _TIGHTER | _SAME_LEVEL
+        # A subscript after the call binds tighter too.
+        or after in _TIGHTER | {TokenType.L_BRACKET}
+        or (arguments and _top_level(arguments[0]) & _LOOSER)
+        or (len(arguments) > 1 and _top_level(arguments[1]) & (_SAME_LEVEL | _LOOSER))
+    ):
+        raise _Refused("rendering regroups regexp_like: add parentheses")
+
+
+def _top_level(argument: list[Token]) -> set[TokenType]:
+    """The kinds of an argument's tokens outside its brackets and CASE ... END."""
+    depth, kinds = 0, set()
+    for token in argument:
+        depth -= (
+            _nesting(token)
+            - (token.token_type is TokenType.CASE)
+            + (token.token_type is TokenType.END)
+        )
+        if depth == 0:
+            kinds.add(token.token_type)
+    return kinds
+
+
+def _closing(tokens: list[Token], open_paren: int) -> int:
+    """The index of the bracket that closes the one at ``open_paren``."""
+    depth = 0
+    for end in range(open_paren, len(tokens)):
+        depth -= _nesting(tokens[end])
+        if depth == 0:
+            return end
+    return len(tokens) - 1
 
 
 def _check_call(function: Token, arguments: list[list[Token]]) -> None:

@@ -727,6 +727,104 @@ def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
 @pytest.mark.parametrize(
     "sql",
     [
+        # Postgres reads the renderings tag ~ 'a' || 'b' as (tag ~ 'a') || 'b', and
+        # 'x' || tag ~ 'a' as ('x' || tag) ~ 'a'.
+        pytest.param(
+            "select regexp_like(tag, 'a' || 'b') from marts.mart_threat_tags", id="pattern"
+        ),
+        pytest.param(
+            "select regexp_like(tag, 'a' || 'b', 'i') from marts.mart_threat_tags",
+            id="pattern-with-a-flag",
+        ),
+        pytest.param(
+            "select regexp_like(tag, tag || 'b') from marts.mart_threat_tags",
+            id="pattern-with-a-column",
+        ),
+        pytest.param(
+            "select regexp_like(tag, top_types ->> 'k') "
+            "from marts.mart_threat_tags, marts.brief_input",
+            id="pattern-with-a-json-operator",
+        ),
+        pytest.param(
+            "select 'x' || regexp_like(tag, 'a') from marts.mart_threat_tags",
+            id="right-of-a-concatenation",
+        ),
+        pytest.param(
+            "select 'x' || \"regexp_like\"(tag, 'a') from marts.mart_threat_tags",
+            id="quoted-name",
+        ),
+        # Postgres rejects each of these texts, a boolean where it takes a number or
+        # text, while each rendering groups another way: 1 + tag ~ 'a' is
+        # (1 + tag) ~ 'a', and tag = 'x' ~ 'a' is tag = ('x' ~ 'a').
+        pytest.param(
+            "select 1 + regexp_like(tag, 'a') from marts.mart_threat_tags",
+            id="right-of-a-tighter-operator",
+        ),
+        pytest.param(
+            "select regexp_like(tag, 'a') * 2 from marts.mart_threat_tags",
+            id="left-of-a-tighter-operator",
+        ),
+        pytest.param(
+            "select regexp_like(tag, 'a')[1] from marts.mart_threat_tags", id="subscripted"
+        ),
+        pytest.param(
+            "select regexp_like(tag = 'x', 'a') from marts.mart_threat_tags",
+            id="subject-with-a-looser-operator",
+        ),
+        pytest.param(
+            "select regexp_like(tag, 'a' = 'b') from marts.mart_threat_tags",
+            id="pattern-with-a-looser-operator",
+        ),
+    ],
+)
+def test_regexp_like_the_rendering_regroups_is_refused(sql: str) -> None:
+    assert _reason(sql) == "rendering regroups regexp_like: add parentheses"
+
+
+@pytest.mark.parametrize(
+    ("call", "rendering"),
+    [
+        # || and ~ share a level, read left to right; = and NOT bind looser.
+        ("regexp_like(tag || 'x', 'a')", "tag || 'x' ~ 'a'"),
+        ("regexp_like(tag, 'a') || 'x'", "tag ~ 'a' || 'x'"),
+        ("regexp_like(tag, ('a' || 'b'))", "tag ~ ('a' || 'b')"),
+        ("not regexp_like(tag, 'a')", "NOT tag ~ 'a'"),
+        ("regexp_like(tag, 'a') = true", "tag ~ 'a' = TRUE"),
+        ("regexp_like(tag, 'a')::text", "CAST(tag ~ 'a' AS TEXT)"),
+        ("regexp_like(tag, lower('A'))", "tag ~ LOWER('A')"),
+        ("'x' || (tag ~ 'a')", "'x' || (tag ~ 'a')"),
+        # Operators inside a CASE, a call or a bracket stay there.
+        (
+            "regexp_like(tag, case when pulse_count = 1 then 'a' end)",
+            "tag ~ CASE WHEN pulse_count = 1 THEN 'a' END",
+        ),
+        ("regexp_like(tag, coalesce(tag, 'a' || 'b'))", "tag ~ COALESCE(tag, 'a' || 'b')"),
+        # + binds tighter than ~, in Postgres as in the rendering.
+        ("regexp_like(tag, tag + 1)", "tag ~ tag + 1"),
+    ],
+    ids=[
+        "concatenated-subject",
+        "left-of-a-concatenation",
+        "parenthesized-pattern",
+        "not",
+        "comparison",
+        "cast",
+        "function-pattern",
+        "parenthesized-operator-right-of-a-concatenation",
+        "case-pattern",
+        "call-pattern",
+        "pattern-with-a-tighter-operator",
+    ],
+)
+def test_regexp_like_the_rendering_groups_alike_is_accepted(call: str, rendering: str) -> None:
+    assert _accepted(f"select {call} from marts.mart_threat_tags").sql == (
+        f"SELECT {rendering} FROM marts.mart_threat_tags {_CAPPED}"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         pytest.param("select * from (from raw.pulses values (1)) t(a)", id="table"),
         pytest.param("from raw.pulses values (1)", id="whole-query"),
         pytest.param("select * from (from pg_shadow values (1)) t(a)", id="catalog-table"),
