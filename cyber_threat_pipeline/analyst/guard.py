@@ -59,7 +59,10 @@ The rules, in order:
    to lower case; quoted ones stay as written), so sqlglot's scope analysis
    matches a CTE reference the way Postgres does. Every table that isn't a CTE
    reference must be one of the 11 marts, written ``marts.<name>`` or
-   ``<name>``, with no catalog part. A CTE named like a mart is refused.
+   ``<name>``, with no catalog part. A CTE named like a mart is refused, and so
+   is a function call where a table's schema or catalog goes
+   (``floor(1).mart_top_pulses``): sqlglot reads it as an empty schema, and the
+   rendering would write ``marts`` over it.
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit
    or a limit that isn't an integer literal becomes ``ROW_CAP + 1``. FETCH
@@ -678,6 +681,13 @@ def _mart_tables(tree: exp.Expr) -> list[exp.Table]:
     # A table no scope resolves (as in a VALUES statement's subquery) is checked
     # as a table, never assumed to be a CTE reference.
     for table in tree.find_all(exp.Table):
+        if any(
+            not isinstance(table.args.get(part), (exp.Identifier, type(None)))
+            for part in ("db", "catalog")
+        ):
+            # floor(1).mart_top_pulses: sqlglot reads the call as an empty schema.
+            name = ".".join(part.sql(dialect=_DIALECT) for part in table.parts)
+            raise _Refused(f"table not allowed: {name}")
         if isinstance(table.this, exp.Func):
             if table.db or table.catalog:
                 raise _Refused("schema-qualified function calls are not allowed")

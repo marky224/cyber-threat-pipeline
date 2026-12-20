@@ -255,6 +255,34 @@ def test_table_in_a_values_subquery_is_checked() -> None:
 
 
 @pytest.mark.parametrize(
+    ("sql", "reason_name"),
+    [
+        # sqlglot reads the call as an empty schema, and the rendering writes marts
+        # over it, with any literal in it.
+        pytest.param(
+            "select * from floor(1).mart_threat_tags", "FLOOR(1).mart_threat_tags", id="schema"
+        ),
+        pytest.param(
+            "select * from lower(interval '1.5 hour').mart_threat_tags t, "
+            "(select interval $$1.5$$ hour) s",
+            "LOWER(INTERVAL '1.5 HOUR').mart_threat_tags",
+            id="schema-holding-an-interval",
+        ),
+        pytest.param(
+            "select * from floor(1).marts.mart_threat_tags",
+            "FLOOR(1).marts.mart_threat_tags",
+            id="catalog",
+        ),
+        pytest.param(
+            "with x as (select 1) select * from floor(1).x", "FLOOR(1).x", id="schema-of-a-cte"
+        ),
+    ],
+)
+def test_function_where_a_table_name_part_goes_is_refused(sql: str, reason_name: str) -> None:
+    assert _reason(sql) == f"table not allowed: {reason_name}"
+
+
+@pytest.mark.parametrize(
     ("sql", "reason"),
     [
         pytest.param(
