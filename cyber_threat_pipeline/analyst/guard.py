@@ -81,9 +81,10 @@ The rules, in order:
    a second string after an interval's field word into a second interval, so
    ``now() - interval '1' day '1' hour`` runs as now minus 23 hours
    (``INTERVAL '1 DAY' + INTERVAL '1 HOUR'``). Second, an unquoted field word
-   after a number, which Postgres rejects the same way: sqlglot writes
-   ``interval '1' day + 2 hour`` as ``INTERVAL '1 DAY' + 2 AS hour``, and
-   ``current_date - 7 day`` would run. Third, a quoted field word after a
+   after a number or a cast's type name, which Postgres rejects the same way:
+   sqlglot writes ``interval '1' day + 2 hour`` as
+   ``INTERVAL '1 DAY' + 2 AS hour``, and ``current_date - 7 day`` and
+   ``current_date - 7::int day`` would run. Third, a quoted field word after a
    plain or dollar-quoted interval string: Postgres reads
    ``interval '1' "day"`` as an interval and a column alias, while sqlglot
    reads ``"day"`` as the unit; only an unquoted word is a field word. A
@@ -359,6 +360,7 @@ _DECIMAL = re.compile(r"[0-9]+\.?[0-9]*([Ee][+-]?[0-9]+)?")
 
 _OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
 _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
+_AFTER_NAME = _OPENING | {TokenType.DOT}
 _KEYWORDS = frozenset({TokenType.FROM, TokenType.FOR})
 
 _MODIFIER = "type modifier must be integer literals"
@@ -632,8 +634,6 @@ def _check_stable(rendering: str) -> None:
 
 _INTERVAL_FIELDS = frozenset({"year", "month", "day", "hour", "minute", "second"})
 _STRINGS = frozenset({TokenType.STRING, TokenType.HEREDOC_STRING})
-# 0x1F has a token kind of its own. X'1F' shares it, but rule 4 refuses that one.
-_NUMBERS = frozenset({TokenType.NUMBER, TokenType.HEX_STRING})
 
 
 def _check_literals(text: str, rendering: str) -> None:
@@ -689,11 +689,16 @@ def _literals(sql: str) -> list[tuple[str, str]]:
             # compared, so no other literal can cancel it (rule 9 in the module
             # docstring).
             raise _Refused(_changed(_interval_literal(token, following[:1])))
-        elif token.token_type in _NUMBERS and following[:1] and _is_field_word(following[0]):
-            # current_date - 7 day: Postgres rejects the text, the rendering runs
-            # (7 AS day). Refused outright like the string above.
-            literal = _folded(f"{token.text} {following[0].text}")
-            raise _Refused(_changed(("an interval literal", literal)))
+        elif (
+            token.token_type in (TokenType.NUMBER, TokenType.DCOLON)
+            and (end := _type_end(tokens, i)) + 1 < len(tokens)
+            and _is_field_word(tokens[end + 1])
+        ):
+            # current_date - 7 day, or 7::int day: Postgres rejects the text, the
+            # rendering runs (7 AS day). Refused outright like the string above.
+            start = tokens[_operand_start(tokens, i)].start
+            value = f"{sql[start : tokens[end].end + 1]} {tokens[end + 1].text}"
+            raise _Refused(_changed(("an interval literal", _folded(value))))
         elif (
             token.text.lower() == "to_char"
             and following[:1]
@@ -722,6 +727,41 @@ def _interval_literal(string: Token, after: list[Token]) -> tuple[str, str]:
 def _is_field_word(token: Token) -> bool:
     """An unquoted field word: a quoted "day" is an identifier, never a field."""
     return token.token_type is TokenType.VAR and token.text.lower() in _INTERVAL_FIELDS
+
+
+def _type_end(tokens: list[Token], i: int) -> int:
+    """The index where the type name after a ``::`` at ``i`` ends; a number is its own end."""
+    if tokens[i].token_type is not TokenType.DCOLON:
+        return i
+    # timestamp with time zone and timestamp(3) with time zone; sqlglot reads any
+    # other type name as one token.
+    words = i + 2
+    if words < len(tokens) and tokens[words].token_type is TokenType.L_PAREN:
+        words += 3
+    zone = [token.text.lower() for token in tokens[words + 1 : words + 3]] == ["time", "zone"]
+    return words + 2 if zone else i + 1
+
+
+def _operand_start(tokens: list[Token], i: int) -> int:
+    """The index where the number at ``i``, or the operand of the ``::`` at ``i``, starts."""
+    start = i
+    while True:
+        # Back over a bracketed group, as in (a + b)::int.
+        depth = _nesting(tokens[start])
+        while depth > 0 and start > 0:
+            start -= 1
+            depth += _nesting(tokens[start])
+        if start == 0:
+            return start
+        here, before = tokens[start], tokens[start - 1]
+        # .5, t.created, abs(2) and x[1] are written without a space.
+        part = before.end + 1 == here.start and (
+            before.token_type is TokenType.DOT
+            or (here.token_type in _AFTER_NAME and _PLAIN_WORD.match(before.text) is not None)
+        )
+        if not part and TokenType.DCOLON not in (here.token_type, before.token_type):
+            return start
+        start -= 1
 
 
 def _nesting(token: Token) -> int:

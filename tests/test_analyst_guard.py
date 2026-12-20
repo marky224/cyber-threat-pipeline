@@ -1159,6 +1159,47 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
             id="field-word-after-a-hexadecimal-number",
         ),
         pytest.param(
+            "select current_date - .5 day",
+            "rendering changes an interval literal: '.5 day'",
+            id="field-word-after-a-decimal-with-no-leading-digit",
+        ),
+        # The same after a cast's type name (CAST(7 AS INT) AS day).
+        pytest.param(
+            "select now() - interval '1' day + 2::int day",
+            "rendering changes an interval literal: '2::int day'",
+            id="field-word-after-a-cast-beside-an-interval",
+        ),
+        pytest.param(
+            "select now() - interval '1' day + 2::int year",
+            "rendering changes an interval literal: '2::int year'",
+            id="field-word-after-a-cast-year",
+        ),
+        pytest.param(
+            "select current_date - 7::int day",
+            "rendering changes an interval literal: '7::int day'",
+            id="field-word-after-a-cast-and-a-date",
+        ),
+        pytest.param(
+            "select created + '2'::int hour from marts.mart_top_pulses",
+            """rendering changes an interval literal: "'2'::int hour\"""",
+            id="field-word-after-a-cast-string",
+        ),
+        pytest.param(
+            "select - (t.a + abs(2))::int::Double  Precision DAY from marts.mart_top_pulses t",
+            "rendering changes an interval literal: '(t.a + abs(2))::int::double precision day'",
+            id="field-word-after-a-chained-cast",
+        ),
+        pytest.param(
+            "select 1 + t.created::timestamp with time zone day from marts.mart_top_pulses t",
+            "rendering changes an interval literal: 't.created::timestamp with time zone day'",
+            id="field-word-after-a-cast-to-a-four-word-type",
+        ),
+        pytest.param(
+            "select created::timestamp(3) with time zone day from marts.mart_top_pulses",
+            "rendering changes an interval literal: 'created::timestamp(3) with time zone day'",
+            id="field-word-after-a-four-word-type-with-a-precision",
+        ),
+        pytest.param(
             "select interval $$1$$ day",
             "rendering changes an interval literal: '1 day'",
             id="field-word-after-a-dollar-quoted-interval",
@@ -1328,6 +1369,21 @@ def test_to_char_format_that_is_not_one_string_literal_is_refused(sql: str) -> N
         pytest.param("select 2 as day", f"SELECT 2 AS day {_CAPPED}", id="number-as-field-word"),
         pytest.param(
             'select 2 "day"', f'SELECT 2 AS "day" {_CAPPED}', id="quoted-label-after-a-number"
+        ),
+        pytest.param(
+            "select 2::int as day",
+            f"SELECT CAST(2 AS INT) AS day {_CAPPED}",
+            id="cast-as-field-word",
+        ),
+        pytest.param(
+            "select current_date - 7::int",
+            f"SELECT CURRENT_DATE - CAST(7 AS INT) {_CAPPED}",
+            id="cast-in-arithmetic",
+        ),
+        pytest.param(
+            "select cast(2 as int) day",
+            f"SELECT CAST(2 AS INT) AS day {_CAPPED}",
+            id="field-word-after-a-parenthesis",
         ),
         pytest.param(
             "select created - interval '1' day * 2 from marts.mart_top_pulses",
