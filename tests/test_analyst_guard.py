@@ -1002,6 +1002,11 @@ def test_regexp_like_the_rendering_groups_alike_is_accepted(call: str, rendering
         pytest.param(
             "select tag, from marts.mart_threat_tags", id="comma-before-the-select-list-from"
         ),
+        # sqlglot drops an AS with no name after it; the comma is still a comma.
+        pytest.param(
+            "select * from marts.mart_threat_tags as, from raw.pulses values (1)",
+            id="after-a-comma-after-a-dangling-as",
+        ),
         # sqlglot moves this FROM after the SELECT; Postgres has no such query.
         pytest.param("from marts.mart_threat_tags select tag", id="before-a-select"),
         pytest.param(
@@ -1143,6 +1148,9 @@ _FRESHNESS = (
             id="where-in-a-short-values-list",
         ),
         pytest.param("values (1), where (2)", id="where-in-a-values-statement"),
+        # sqlglot drops an AS with no name after it; the comma is still a comma.
+        pytest.param("select 1 as, where true", id="where-after-a-dangling-as"),
+        pytest.param("values (1) as, where (2)", id="where-after-a-dangling-as-in-values"),
         # Each clause word sqlglot reads there.
         *(
             pytest.param(

@@ -441,8 +441,9 @@ _TABLE_STARTS = frozenset(
 _SET_OPERATORS = frozenset({TokenType.UNION, TokenType.INTERSECT, TokenType.EXCEPT})
 # A word after these is a name, even a reserved one (t.union, 1 as from).
 _NAME_MARKERS = frozenset({TokenType.ALIAS, TokenType.DOT})
-# What can follow one and is no name: WITH x AS (...), t.*.
-_AFTER_MARKER = frozenset({TokenType.L_PAREN, TokenType.STAR})
+# What can follow one and is no name: WITH x AS (...), t.*, and a comma, which sqlglot
+# reads as one after a dangling AS (select 1 as, where true).
+_AFTER_MARKER = frozenset({TokenType.L_PAREN, TokenType.STAR, TokenType.COMMA})
 # Clause words Postgres never takes right after a comma (a comma then FROM is rule 3's
 # own case), and the ones that need a count after them.
 _CLAUSE_WORDS = frozenset(
