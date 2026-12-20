@@ -18,10 +18,14 @@ The rules, in order:
    FROM, read from the text's tokens: Postgres has no such query, while sqlglot
    moves the FROM after a SELECT, or drops it, with the tables and any literal
    in it, when a VALUES, TABLE or parenthesized query follows. A FROM counts
-   where a query starts, and where a table goes: after FROM, JOIN, LATERAL,
-   OUTER or CROSS APPLY, or a comma outside a select list. A word after AS or a
-   dot is a name there (``t.union``, ``1 as from``), and so is ``apply`` alone;
-   the FROM of IS [NOT] DISTINCT FROM is an operator.
+   where a query starts, and where a table goes: after FROM, JOIN,
+   STRAIGHT_JOIN, LATERAL, OUTER or CROSS APPLY, or any comma. Postgres takes
+   no FROM right after a comma, not even a select list's own (``select tag,
+   from t``), while sqlglot reads a comma after any clause as a join
+   (``select 1 where true, from raw.pulses r (select 1) u`` keeps only the
+   parenthesized query). A word after AS or a dot is a name there
+   (``t.union``, ``1 as from``), and so is ``apply`` alone; the FROM of
+   IS [NOT] DISTINCT FROM is an operator.
    The pipe operator ``|>`` is refused: Postgres has none, and sqlglot folds
    the query before it into a CTE and drops what the pipe's SELECT reads.
 4. Every node's class must be on an allow-list, so writes, DDL, SELECT INTO,
@@ -411,9 +415,17 @@ _OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
 _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
 _AFTER_NAME = _OPENING | {TokenType.DOT}
 _KEYWORDS = frozenset({TokenType.FROM, TokenType.FOR})
-# Where sqlglot reads a table, or a query with no parentheses of its own.
+# Where sqlglot reads a table, or a query with no parentheses of its own. STRAIGHT_JOIN
+# is a join by itself to sqlglot's parser, with or without JOIN after it.
 _TABLE_STARTS = frozenset(
-    {TokenType.FROM, TokenType.COMMA, TokenType.JOIN, TokenType.LATERAL, TokenType.APPLY}
+    {
+        TokenType.FROM,
+        TokenType.COMMA,
+        TokenType.JOIN,
+        TokenType.STRAIGHT_JOIN,
+        TokenType.LATERAL,
+        TokenType.APPLY,
+    }
 )
 _SET_OPERATORS = frozenset({TokenType.UNION, TokenType.INTERSECT, TokenType.EXCEPT})
 # A word after these is a name, even a reserved one (t.union, 1 as from).
@@ -671,12 +683,10 @@ def _check_leading_from(tokens: list[Token]) -> None:
         before = kinds[i - 1] if i > 0 else None
         if kind is TokenType.FROM and (
             heads[-1] in (None, TokenType.WITH)
-            # Where a table or an argument goes; after a comma in a select list
-            # it is the SELECT's own FROM.
-            or (
-                before in _TABLE_STARTS
-                and (before, heads[-1]) != (TokenType.COMMA, TokenType.SELECT)
-            )
+            # Where a table goes. Postgres takes no FROM right after a comma, not
+            # even a select list's own, and sqlglot reads a comma after any clause
+            # as a join.
+            or before in _TABLE_STARTS
         ):
             raise _Refused("rendering drops a FROM clause")
         if kind in _SET_OPERATORS and before is not TokenType.STAR:

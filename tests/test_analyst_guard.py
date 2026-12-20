@@ -904,6 +904,43 @@ def test_regexp_like_the_rendering_groups_alike_is_accepted(call: str, rendering
             "select * from marts.mart_threat_tags t, from raw.pulses values (1)",
             id="after-a-comma-between-tables",
         ),
+        # STRAIGHT_JOIN is a join to sqlglot with no JOIN after it.
+        pytest.param(
+            "select * from marts.mart_threat_tags t straight_join from raw.pulses values (1)",
+            id="after-straight-join",
+        ),
+        # sqlglot reads a comma after any clause as a join, and Postgres takes no FROM
+        # right after a comma, not even a select list's own.
+        pytest.param(
+            "select 1 as a where true, from raw.pulses r (select 1) u",
+            id="after-a-comma-after-where",
+        ),
+        pytest.param(
+            "select * from (select 1 as a where true, "
+            "from raw.pulses r join pg_shadow p on true (select 1) u) s",
+            id="after-a-comma-after-where-with-a-catalog-table",
+        ),
+        pytest.param(
+            "with x as (select 1 as a having true, from raw.pulses r (select 1) u) select * from x",
+            id="after-a-comma-after-having",
+        ),
+        pytest.param(
+            "select * from (select 1 as a fetch first 1 rows only, "
+            "from raw.pulses r (select 1) u) s",
+            id="after-a-comma-after-fetch",
+        ),
+        pytest.param(
+            "select 1 as a offset 0, from raw.pulses r (select 1) u",
+            id="after-a-comma-after-offset",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t, "
+            "select 1 as a where true, from raw.pulses values (1)",
+            id="after-a-comma-after-a-select-where-a-table-goes",
+        ),
+        pytest.param(
+            "select tag, from marts.mart_threat_tags", id="comma-before-the-select-list-from"
+        ),
         # sqlglot moves this FROM after the SELECT; Postgres has no such query.
         pytest.param("from marts.mart_threat_tags select tag", id="before-a-select"),
         pytest.param(
@@ -971,13 +1008,8 @@ def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
             f"SELECT 1 UNION (SELECT 2) {_CAPPED}",
             id="is-not-distinct-from-after-a-set-operator",
         ),
-        # sqlglot drops a comma before the select list's FROM, and reads EXCEPT after a
-        # star as a list of columns (Postgres rejects that rendering), not a query.
-        pytest.param(
-            "select tag, from marts.mart_threat_tags",
-            f"SELECT tag FROM marts.mart_threat_tags {_CAPPED}",
-            id="comma-before-the-select-list-from",
-        ),
+        # sqlglot reads EXCEPT after a star as a list of columns (Postgres rejects that
+        # rendering), not a query.
         pytest.param(
             "select * except (tag) from marts.mart_threat_tags",
             f"SELECT * EXCEPT (tag) FROM marts.mart_threat_tags {_CAPPED}",
