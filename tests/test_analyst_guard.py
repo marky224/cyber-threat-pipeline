@@ -1168,6 +1168,12 @@ _FRESHNESS = (
                 "intersect select 2",
             )
         ),
+        # sqlglot reads LIMIT, OFFSET or WINDOW after a comma as a column; Postgres
+        # takes none of them there, and main renders each as written.
+        *(
+            pytest.param(f"select tag, {word} from marts.mart_threat_tags", id=f"before-{word}")
+            for word in ("limit", "offset", "window")
+        ),
     ],
 )
 def test_comma_before_a_clause_word_is_refused(sql: str) -> None:
