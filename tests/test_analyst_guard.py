@@ -731,6 +731,52 @@ def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
             "with x as (select 1) from raw.pulses t table marts.mart_threat_tags",
             id="before-table-after-with",
         ),
+        pytest.param("select 1 except from raw.pulses values (1)", id="after-except"),
+        pytest.param("select 1 intersect from raw.pulses values (1)", id="after-intersect"),
+        pytest.param("select * from lateral from raw.pulses values (1)", id="after-lateral"),
+        # A SELECT, or a set operator's word after a dot, inside the leading FROM
+        # doesn't end it.
+        pytest.param(
+            "select * from (from raw.pulses, select 1 as a values (1)) t(a)",
+            id="select-inside-the-from",
+        ),
+        pytest.param(
+            "select * from (from pg_shadow, select 1 as a values (1)) t(a)",
+            id="select-inside-the-from-of-a-catalog-table",
+        ),
+        pytest.param(
+            "select * from (from raw.pulses r join raw.pulses s on r.union values (1)) t(a)",
+            id="name-after-a-dot-inside-the-from",
+        ),
+        pytest.param(
+            "select * from (from (select interval '1.5 hour') x, select 1 as a values (1)) t(a), "
+            "(select interval $$1.5$$ hour) s",
+            id="interval-beside-a-select-inside-the-from",
+        ),
+        # OUTER APPLY and CROSS APPLY are joins to sqlglot.
+        pytest.param(
+            "select * from marts.mart_threat_tags t outer apply from raw.pulses r (select 1) u",
+            id="after-outer-apply",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t outer apply with x as (select 1) "
+            "from raw.pulses r table marts.mart_threat_tags",
+            id="after-outer-apply-and-with",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t cross apply from raw.pulses values (1)",
+            id="after-cross-apply",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t, from raw.pulses values (1)",
+            id="after-a-comma-between-tables",
+        ),
+        # sqlglot moves this FROM after the SELECT; Postgres has no such query.
+        pytest.param("from marts.mart_threat_tags select tag", id="before-a-select"),
+        pytest.param(
+            "select * from (from marts.mart_threat_tags select tag) t",
+            id="before-a-select-in-a-subquery",
+        ),
     ],
 )
 def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
@@ -758,6 +804,62 @@ def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
         (
             "select 1 as union from marts.mart_threat_tags where tag in (select 'a')",
             f"SELECT 1 AS union FROM marts.mart_threat_tags WHERE tag IN (SELECT 'a') {_CAPPED}",
+        ),
+        # A reserved word after AS or a dot is a name, and IS DISTINCT FROM's FROM is
+        # an operator, so each query here starts with its SELECT.
+        pytest.param(
+            "select 1 as from from marts.mart_threat_tags where tag in (select 'abc')",
+            f"SELECT 1 AS from FROM marts.mart_threat_tags WHERE tag IN (SELECT 'abc') {_CAPPED}",
+            id="from-as-a-label",
+        ),
+        pytest.param(
+            "select tag as from from marts.mart_threat_tags where pulse_count is distinct from 1",
+            "SELECT tag AS from FROM marts.mart_threat_tags "
+            f"WHERE pulse_count IS DISTINCT FROM 1 {_CAPPED}",
+            id="from-as-a-label-and-is-distinct-from",
+        ),
+        *(
+            pytest.param(
+                f"select t.{word} from (select 1 as {word}) t where 1 in (select 1)",
+                f"SELECT t.{word} FROM (SELECT 1 AS {word}) AS t WHERE 1 IN (SELECT 1) {_CAPPED}",
+                id=f"{word}-after-a-dot",
+            )
+            for word in ("union", "except", "intersect", "from")
+        ),
+        pytest.param(
+            "select 1 union (select 2) limit case when 1 is distinct from 2 then (select 1) "
+            "else 1 end",
+            f"SELECT 1 UNION (SELECT 2) {_CAPPED}",
+            id="is-distinct-from-after-a-set-operator",
+        ),
+        pytest.param(
+            "select 1 union (select 2) limit case when 1 is not distinct from 2 then (select 1) "
+            "else 1 end",
+            f"SELECT 1 UNION (SELECT 2) {_CAPPED}",
+            id="is-not-distinct-from-after-a-set-operator",
+        ),
+        # sqlglot drops a comma before the select list's FROM, and reads EXCEPT after a
+        # star as a list of columns (Postgres rejects that rendering), not a query.
+        pytest.param(
+            "select tag, from marts.mart_threat_tags",
+            f"SELECT tag FROM marts.mart_threat_tags {_CAPPED}",
+            id="comma-before-the-select-list-from",
+        ),
+        pytest.param(
+            "select * except (tag) from marts.mart_threat_tags",
+            f"SELECT * EXCEPT (tag) FROM marts.mart_threat_tags {_CAPPED}",
+            id="except-after-a-star",
+        ),
+        pytest.param(
+            "select t.* except (tag) from marts.mart_threat_tags t",
+            f"SELECT t.* EXCEPT (tag) FROM marts.mart_threat_tags AS t {_CAPPED}",
+            id="except-after-a-qualified-star",
+        ),
+        # Postgres has no APPLY keyword, and sqlglot reads one only after OUTER or CROSS.
+        pytest.param(
+            "select apply from (select 1 as apply) t",
+            f"SELECT apply FROM (SELECT 1 AS apply) AS t {_CAPPED}",
+            id="apply-as-a-column",
         ),
     ],
 )

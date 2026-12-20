@@ -14,10 +14,14 @@ The rules, in order:
 2. One statement: at most one ``;``, and only as the last token, counted on
    sqlglot's own tokens, so a ``;`` inside a string or a comment doesn't count.
 3. The statement, and every CTE body, is a query: SELECT, UNION, INTERSECT,
-   EXCEPT or VALUES, with or without WITH. No query, at any depth, has a FROM
-   before its VALUES, TABLE or parenthesized query, read from the text's
-   tokens: Postgres rejects it, while sqlglot drops the FROM, with any literal
-   in it, so no later rule sees the tables it names.
+   EXCEPT or VALUES, with or without WITH. No query, at any depth, starts with
+   FROM, read from the text's tokens: Postgres has no such query, while sqlglot
+   moves the FROM after a SELECT, or drops it, with the tables and any literal
+   in it, when a VALUES, TABLE or parenthesized query follows. A FROM counts
+   where a query starts, and where a table goes: after FROM, JOIN, LATERAL,
+   OUTER or CROSS APPLY, or a comma outside a select list. A word after AS or a
+   dot is a name there (``t.union``, ``1 as from``), and so is ``apply`` alone;
+   the FROM of IS [NOT] DISTINCT FROM is an operator.
 4. Every node's class must be on an allow-list, so writes, DDL, SELECT INTO,
    row locks and every other statement are refused by absence. E'' and U&''
    strings are refused by name: sqlglot writes E-strings back without escaping
@@ -382,11 +386,16 @@ _OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
 _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
 _AFTER_NAME = _OPENING | {TokenType.DOT}
 _KEYWORDS = frozenset({TokenType.FROM, TokenType.FOR})
-_QUERY_STARTS = frozenset(
-    {TokenType.SELECT, TokenType.WITH, TokenType.VALUES, TokenType.TABLE, TokenType.FROM}
+# Where sqlglot reads a table, or a query with no parentheses of its own.
+_TABLE_STARTS = frozenset(
+    {TokenType.FROM, TokenType.COMMA, TokenType.JOIN, TokenType.LATERAL, TokenType.APPLY}
 )
-_TABLE_STARTS = frozenset({TokenType.FROM, TokenType.COMMA, TokenType.JOIN, TokenType.LATERAL})
 _SET_OPERATORS = frozenset({TokenType.UNION, TokenType.INTERSECT, TokenType.EXCEPT})
+# A word after these is a name, even a reserved one (t.union, 1 as from).
+_NAME_MARKERS = frozenset({TokenType.ALIAS, TokenType.DOT})
+# What can follow one and is no name: WITH x AS (...), t.*.
+_AFTER_MARKER = _OPENING | {TokenType.STAR}
+
 
 _MODIFIER = "type modifier must be integer literals"
 
@@ -572,32 +581,30 @@ def _check_written(text: str, tree: exp.Expr) -> None:
 
 
 def _check_leading_from(tokens: list[Token]) -> None:
-    """Rule 3: no query has a FROM before its VALUES, TABLE or parenthesized query."""
-    # For each open parenthesis, the keyword its query starts with: None while a
-    # query can still start there, and NULL where none can.
+    """Rule 3: no query, at any depth, starts with FROM."""
+    kinds = _clause_kinds(tokens)
+    # For each open parenthesis, what its query has started with: None while a
+    # query can still start there, NULL where none can.
     heads: list[TokenType | None] = [None]
-    for i, token in enumerate(tokens):
-        kind = token.token_type
-        before = tokens[i - 1].token_type if i > 0 else None
-        if (
-            heads[-1] is TokenType.FROM
-            and before not in _TABLE_STARTS
-            and kind is not TokenType.SELECT
-            and _starts_query(tokens, i)
+    for i, kind in enumerate(kinds):
+        before = kinds[i - 1] if i > 0 else None
+        if kind is TokenType.FROM and (
+            heads[-1] in (None, TokenType.WITH)
+            # Where a table or an argument goes; after a comma in a select list
+            # it is the SELECT's own FROM.
+            or (
+                before in _TABLE_STARTS
+                and (before, heads[-1]) != (TokenType.COMMA, TokenType.SELECT)
+            )
         ):
             raise _Refused("rendering drops a FROM clause")
-        if kind in _SET_OPERATORS and before not in (TokenType.ALIAS, TokenType.STAR):
+        if kind in _SET_OPERATORS and before is not TokenType.STAR:
             heads[-1] = None
         elif kind is TokenType.SELECT or (
-            kind in _QUERY_STARTS and heads[-1] in (None, TokenType.WITH)
+            kind is TokenType.WITH and (heads[-1] is None or before in _TABLE_STARTS)
         ):
             heads[-1] = kind
-        elif kind is TokenType.FROM and heads[-1] is TokenType.SELECT:
-            heads[-1] = TokenType.NULL
-        elif kind is TokenType.FROM and before in _TABLE_STARTS:
-            # A query with no parentheses of its own, where a table or an argument goes.
-            heads[-1] = kind
-        elif before is TokenType.L_PAREN:
+        elif kind is TokenType.FROM or before is TokenType.L_PAREN:
             heads[-1] = TokenType.NULL
         if kind is TokenType.L_PAREN:
             # trim(from x) is a call.
@@ -606,10 +613,25 @@ def _check_leading_from(tokens: list[Token]) -> None:
             heads.pop()
 
 
-def _starts_query(tokens: list[Token], i: int) -> bool:
-    while i < len(tokens) and tokens[i].token_type is TokenType.L_PAREN:
-        i += 1
-    return i < len(tokens) and tokens[i].token_type in _QUERY_STARTS
+def _clause_kinds(tokens: list[Token]) -> list[TokenType]:
+    """Each token's kind as rule 3 reads it.
+
+    A word after AS or a dot is a name (VAR), and so is APPLY unless OUTER or CROSS
+    comes before it (Postgres has no APPLY; sqlglot reads only those two as a join).
+    IS [NOT] DISTINCT FROM's FROM starts no clause, so it is a VAR too.
+    """
+    kinds: list[TokenType] = []
+    for token in tokens:
+        kind = token.token_type
+        name = (kinds[-1:] != [] and kinds[-1] in _NAME_MARKERS and kind not in _AFTER_MARKER) or (
+            kind is TokenType.APPLY and kinds[-1:] not in ([TokenType.OUTER], [TokenType.CROSS])
+        )
+        operator = kind is TokenType.FROM and (
+            kinds[-2:] == [TokenType.IS, TokenType.DISTINCT]
+            or kinds[-3:] == [TokenType.IS, TokenType.NOT, TokenType.DISTINCT]
+        )
+        kinds.append(TokenType.VAR if name or operator else kind)
+    return kinds
 
 
 def _check_call(function: Token, arguments: list[list[Token]]) -> None:
