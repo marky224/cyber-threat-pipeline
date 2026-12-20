@@ -515,6 +515,13 @@ def test_function_in_from_is_refused_with_a_function_reason() -> None:
             id="quoted-extract-of-a-column-unit",
         ),
         pytest.param("select \"position\"('abc', 'b')", "position", id="quoted-position"),
+        # An ORDER BY inside a nested query belongs to that query, not to the call.
+        pytest.param(
+            "select ltrim((select tag from marts.mart_threat_tags order by tag limit 1), 'b', "
+            "interval '1.5 hour'), interval $$1.5$$ hour",
+            "ltrim",
+            id="ltrim-of-a-query-with-an-order-by",
+        ),
     ],
 )
 def test_call_with_too_many_arguments_is_refused(sql: str, name: str) -> None:
@@ -1037,6 +1044,18 @@ def test_pipe_operator_is_refused(sql: str) -> None:
         ),
         pytest.param("select 1::numeric('x')", id="string-that-is-no-integer"),
         pytest.param("select 1::numeric((1 + 2))", id="parenthesized-sum"),
+        # Postgres would read each of these as an integer too; they stay refused, as
+        # a model is very unlikely to write them.
+        pytest.param("select 1::numeric(((3)))", id="two-pairs-of-parentheses"),
+        pytest.param("select 1::numeric((('3')))", id="quoted-in-two-pairs-of-parentheses"),
+        pytest.param("select 1::varchar(((10)))", id="varchar-in-two-pairs-of-parentheses"),
+        pytest.param("select 1::numeric('+3')", id="signed-string"),
+        pytest.param("select 1::numeric(' 3')", id="string-with-a-leading-space"),
+        pytest.param("select 1::numeric('3 ')", id="string-with-a-trailing-space"),
+        pytest.param("select 1::numeric(3, '-2')", id="negative-scale-string"),
+        pytest.param("select 1::numeric('3x')", id="string-with-a-letter"),
+        pytest.param("select 1::numeric('0x1F')", id="hexadecimal-string"),
+        pytest.param("select 1::numeric('1_0')", id="string-with-an-underscore"),
     ],
 )
 def test_type_modifier_that_is_not_integers_is_refused(sql: str) -> None:
