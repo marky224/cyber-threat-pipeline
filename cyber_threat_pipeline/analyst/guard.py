@@ -21,13 +21,21 @@ The rules, in order:
    their backslashes, so a rendering could turn the rest of a string into SQL.
 5. A typed function must be on ``_FUNCTIONS``, and an ``Anonymous`` one's
    lower-cased name on ``_FUNCTION_NAMES``. A schema-qualified function call is
-   refused. A function in FROM is checked here, as a function. A date_part or
+   refused. A function in FROM is checked here, as a function. A call may have
+   no more arguments than Postgres takes (``_MAX_ARGUMENTS``), counted on the
+   text's tokens: sqlglot 30.40.0 drops surplus ones as it parses, so the tree
+   doesn't have them. The rendering would be another query than the model's,
+   and a literal dropped with them would count on the text side of rule 9 only,
+   where it cancels one only the rendering has. A date_part or
    EXTRACT unit that sqlglot reads from a string or a word must be one plain
    word (letters and underscores): sqlglot has written such a unit back as
    bare SQL (30.21.0 did for date_part's string, and 30.40.0 still does for a
    quoted EXTRACT unit), so ``'epoch from x), pg_sleep(4), extract(year'`` is
    refused where the model wrote it.
-6. A cast must be to one of the built-in types in ``_CAST_TYPES``.
+6. A cast must be to one of the built-in types in ``_CAST_TYPES``. A type
+   modifier (the ``(10, 2)`` of ``numeric(10, 2)``, and the precision of
+   ``current_timestamp(3)``) must be integer literals: sqlglot drops other text
+   there, as it does a surplus argument.
 7. Identifiers are first normalized the way Postgres folds them (unquoted names
    to lower case; quoted ones stay as written), so sqlglot's scope analysis
    matches a CTE reference the way Postgres does. Every table that isn't a CTE
@@ -38,8 +46,8 @@ The rules, in order:
    or a limit that isn't an integer literal becomes ``ROW_CAP + 1``. FETCH
    with WITH TIES or PERCENT is refused, since neither keeps a row cap. A
    count that is replaced may not hold an interval or to_char literal: the
-   replacement drops it from the rendering, so rule 9 would count it on the
-   text side only, where it cancels one only the rendering has. The
+   replacement is one more way a literal leaves the rendering and could cancel
+   another in rule 9, as a surplus argument's would (rule 5). The
    rendering is then parsed again, must pass rules 1-7 again, and must render
    to the same text. sqlglot rewrites some constructs as it writes them (it
    writes the malformed number ``.100.0`` as ``0.100.0``, which reads again
@@ -280,6 +288,47 @@ _FUNCTION_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# The most arguments Postgres takes for each function, by the name as written.
+# coalesce, concat, greatest, least, unnest, json_extract_path, rank and
+# dense_rank take any number (the last two before WITHIN GROUP).
+_MAX_ARGUMENTS: dict[str, int] = {
+    name: most
+    for most, names in (
+        (0, "current_date now row_number"),
+        (
+            1,
+            "abs array_agg avg bool_and bool_or ceil ceiling char_length character_length count "
+            "current_timestamp every extract first_value floor jsonb_agg jsonb_array_elements "
+            "jsonb_array_elements_text jsonb_array_length jsonb_each jsonb_each_text "
+            "jsonb_object_keys jsonb_typeof last_value lower max min ntile percentile_cont "
+            "percentile_disc position sqrt sum upper",
+        ),
+        (
+            2,
+            "age btrim date_part left length ltrim mod nullif pow power right round rtrim "
+            "string_agg strpos to_char trim trunc",
+        ),
+        (3, "date_trunc lag lead make_date regexp_like replace split_part substr substring"),
+        # generate_series(timestamptz, timestamptz, interval, time zone): Postgres 16.
+        (4, "generate_series"),
+        # Names Postgres doesn't have, which sqlglot writes as one of the functions
+        # above or as an operator or a cast: what that takes.
+        (
+            1,
+            "arrayagg booland_agg boolor_agg date_to_date_str lcase logical_and logical_or "
+            "time_to_time_str ts_or_ds_to_date_str ucase",
+        ),
+        (
+            2,
+            "charindex group_concat instr json_extract json_extract_scalar len locate "
+            "regexp_i_like str_position truncate",
+        ),
+        (3, "date_from_parts datefromparts timestamp_trunc"),
+        (4, "exploding_generate_series"),
+    )
+    for name in names.split()
+}
+
 _CAST_TYPES: frozenset[DType] = frozenset(
     {
         DType.SMALLINT,
@@ -303,6 +352,12 @@ _CAST_TYPES: frozenset[DType] = frozenset(
 _INTEGER = re.compile(r"[0-9]+")
 _SIGNED_INTEGER = re.compile(r"[+-]?[0-9]+")
 _PLAIN_WORD = re.compile(r"[A-Za-z_]+")
+
+_OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
+_CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
+_KEYWORDS = frozenset({TokenType.FROM, TokenType.FOR})
+
+_MODIFIER = "type modifier must be integer literals"
 
 
 @dataclass(frozen=True)
@@ -336,6 +391,7 @@ def check(text: str) -> Checked | Refusal:
     try:
         tree = _parse(text)
         tables, functions = _inspect(tree)
+        _check_written(text, tree)
         rendering = _render(tree, tables)
         _check_stable(rendering)
         _check_literals(text, rendering)
@@ -412,6 +468,10 @@ def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
             and not _PLAIN_WORD.fullmatch(node.this.name)
         ):
             raise _Refused("date_part or extract unit must be one plain word")
+        if isinstance(node, exp.DataTypeParam) and (
+            node.args.get("expression") is not None or not _plain_integer(node.this)
+        ):
+            raise _Refused(_MODIFIER)
         if isinstance(node, exp.Anonymous):
             name = node.name.lower()
             if name not in _FUNCTION_NAMES:
@@ -431,6 +491,49 @@ def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
 
 def _plain_string(node: exp.Expr | None) -> bool:
     return isinstance(node, exp.Literal) and node.is_string
+
+
+def _plain_integer(node: exp.Expr) -> bool:
+    return (
+        isinstance(node, exp.Literal)
+        and not node.is_string
+        and _INTEGER.fullmatch(node.this) is not None
+    )
+
+
+def _check_written(text: str, tree: exp.Expr) -> None:
+    """Rules 5 and 6 on the text's tokens: what sqlglot drops as it parses."""
+    tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
+    # round(a, b, c) in WITH round(a, b, c) AS (...), or after a table, is an alias
+    # with its columns, not a call.
+    aliases = {
+        alias.this.meta.get("start")
+        for alias in tree.find_all(exp.TableAlias)
+        if alias.this is not None and alias.args.get("columns")
+    }
+    for i, token in enumerate(tokens):
+        name = token.text.lower()
+        if (
+            name in _MAX_ARGUMENTS
+            and tokens[i + 1 : i + 2]
+            and tokens[i + 1].token_type is TokenType.L_PAREN
+            and token.start not in aliases
+        ):
+            arguments = _arguments(tokens, i + 1)
+            if len(arguments) > _MAX_ARGUMENTS[name] or (
+                name == "substring" and _surplus_keyword(arguments)
+            ):
+                raise _Refused(f"too many arguments to {name}")
+            # Its one argument is the timestamp type's modifier.
+            if name == "current_timestamp" and not _precision(tokens[i + 2 : i + 4]):
+                raise _Refused(_MODIFIER)
+
+
+def _precision(inside: list[Token]) -> bool:
+    """Whether the tokens after current_timestamp's ``(`` are ``)`` or an integer and ``)``."""
+    if inside[0].token_type is TokenType.NUMBER and _INTEGER.fullmatch(inside[0].text):
+        inside = inside[1:]
+    return inside[0].token_type is TokenType.R_PAREN
 
 
 def _mart_tables(tree: exp.Expr) -> list[exp.Table]:
@@ -496,16 +599,11 @@ def _render(tree: exp.Expr, tables: list[exp.Table]) -> str:
 
 
 def _within_cap(count: exp.Expr) -> bool:
-    return (
-        isinstance(count, exp.Literal)
-        and not count.is_string
-        and _INTEGER.fullmatch(count.this) is not None
-        and int(count.this) <= ROW_CAP + 1
-    )
+    return _plain_integer(count) and int(count.name) <= ROW_CAP + 1
 
 
 def _check_replaced(count: exp.Expr) -> None:
-    """Rule 8: a count the cap replaces holds no literal that rule 9 compares."""
+    """Rule 8: a count the cap replaces has no interval or to_char literal in its tree."""
     if count.find(exp.Interval, exp.TimeToStr) is not None:
         raise _Refused("outer limit holds an interval or to_char literal")
 
@@ -616,26 +714,53 @@ def _is_field_word(token: Token) -> bool:
     return token.token_type is TokenType.VAR and token.text.lower() in _INTERVAL_FIELDS
 
 
+def _nesting(token: Token) -> int:
+    return (token.token_type in _CLOSING) - (token.token_type in _OPENING)
+
+
 def _second_argument(tokens: list[Token], open_paren: int) -> str | None:
     """The text of a call's second argument when it is one string token."""
-    depth, argument, current = 0, 0, []
-    for token in tokens[open_paren:]:
-        if token.token_type is TokenType.L_PAREN:
-            depth += 1
-            if depth == 1:
-                continue
-        elif token.token_type is TokenType.R_PAREN:
-            depth -= 1
-            if depth == 0:
-                break
-        elif token.token_type is TokenType.COMMA and depth == 1:
-            argument += 1
-            continue
-        if argument == 1:
-            current.append(token)
-    if len(current) == 1 and current[0].token_type is TokenType.STRING:
-        return current[0].text
+    second = _arguments(tokens, open_paren)[1:2]
+    if second and len(second[0]) == 1 and second[0][0].token_type is TokenType.STRING:
+        return second[0][0].text
     return None
+
+
+def _arguments(tokens: list[Token], open_paren: int) -> list[list[Token]]:
+    """A call's arguments, split at its own commas, up to an ORDER BY."""
+    depth = 0
+    arguments: list[list[Token]] = [[]]
+    for token in tokens[open_paren:]:
+        if token.token_type in _CLOSING:
+            depth -= 1
+        if depth == 1 and token.token_type is TokenType.COMMA:
+            arguments.append([])
+        elif depth == 1 and token.token_type is TokenType.ORDER_BY:
+            break
+        elif depth > 0:
+            arguments[-1].append(token)
+        if token.token_type in _OPENING:
+            depth += 1
+        elif depth == 0:
+            break
+    return arguments if arguments != [[]] else []
+
+
+def _surplus_keyword(arguments: list[list[Token]]) -> bool:
+    """Whether a substring call has a FROM or FOR beside a comma, or the same one twice.
+
+    Postgres takes neither, and sqlglot drops the value after the surplus one.
+    """
+    keywords: list[TokenType] = []
+    depth, before = 0, None
+    for argument in arguments:
+        for token in argument:
+            depth -= _nesting(token)
+            # The FROM of IS DISTINCT FROM isn't substring's own.
+            if depth == 0 and token.token_type in _KEYWORDS and before is not TokenType.DISTINCT:
+                keywords.append(token.token_type)
+            before = token.token_type
+    return bool(keywords) and (len(arguments) > 1 or len(keywords) > len(set(keywords)))
 
 
 def _first_line(error: Exception) -> str:

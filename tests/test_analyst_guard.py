@@ -373,6 +373,249 @@ def test_function_in_from_is_refused_with_a_function_reason() -> None:
 
 
 @pytest.mark.parametrize(
+    ("sql", "name"),
+    [
+        # sqlglot drops a surplus argument as it parses, so the rendering would run
+        # without it; a dropped interval would also cancel, in rule 9's comparison,
+        # one that only the rendering has.
+        pytest.param(
+            "select string_agg(created, 'YYYY', interval '1.5 hour', 1), interval $$1.5$$ hour "
+            "from marts.mart_top_pulses",
+            "string_agg",
+            id="string_agg-beside-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select string_agg(tag, ',', 1, 2) from marts.mart_threat_tags",
+            "string_agg",
+            id="string_agg",
+        ),
+        pytest.param(
+            "select * from (values (interval $$1.5$$ hour) "
+            "limit extract(day from now(interval '1.5 hour'))::int) t",
+            "now",
+            id="now-in-an-inner-limit",
+        ),
+        pytest.param(
+            "select now() - interval $$1.5$$ hour, now(interval '1.5 hour')",
+            "now",
+            id="now-beside-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "limit length(ltrim('a', 'b', interval '1.5 hour'))",
+            "ltrim",
+            id="ltrim-in-the-outer-limit",
+        ),
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "fetch first (length(rtrim('a', 'b', interval '1.5 hour'))) rows only",
+            "rtrim",
+            id="rtrim-in-a-fetch-count",
+        ),
+        pytest.param(
+            "select now(-1) over (partition by tag order by tag "
+            "rows between 1 preceding and current row) from marts.mart_threat_tags",
+            "now",
+            id="now-as-a-window-function",
+        ),
+        # sqlglot reads left's third argument as a flag and rewrites the second.
+        pytest.param(
+            "select left(tag, -2, 1) from marts.mart_threat_tags", "left", id="left-third-argument"
+        ),
+        pytest.param("select round(1.234, 2, 3)", "round", id="round"),
+        # A name Postgres doesn't have, which sqlglot writes as STRING_AGG.
+        pytest.param(
+            "select GROUP_CONCAT(tag, ',', interval '1.5 hour'), interval $$1.5$$ hour "
+            "from marts.mart_threat_tags",
+            "group_concat",
+            id="another-spelling-of-string_agg",
+        ),
+        # substring's keyword form takes one FROM and one FOR, and no comma.
+        pytest.param(
+            "select substring('a', 1 for interval '1.5 hour'), interval $$1.5$$ hour",
+            "substring",
+            id="substring-for-after-a-comma",
+        ),
+        pytest.param(
+            "select substring('a', 1, 2 from interval '1.5 hour'), interval $$1.5$$ hour",
+            "substring",
+            id="substring-from-after-a-comma",
+        ),
+        pytest.param(
+            "select substring('a' from interval '1.5 hour' from 1), interval $$1.5$$ hour",
+            "substring",
+            id="substring-from-twice",
+        ),
+    ],
+)
+def test_call_with_too_many_arguments_is_refused(sql: str, name: str) -> None:
+    assert _reason(sql) == f"too many arguments to {name}"
+
+
+# Each function in the guard's table, called with the most arguments it takes.
+_FULL_CALLS = {
+    "abs": "abs(-1)",
+    "age": "age(now(), created)",
+    "array_agg": "array_agg(tag order by tag, created)",
+    "arrayagg": "arrayagg(tag)",
+    "avg": "avg(pulse_count)",
+    "bool_and": "bool_and(in_kev)",
+    "bool_or": "bool_or(in_kev)",
+    "booland_agg": "booland_agg(in_kev)",
+    "boolor_agg": "boolor_agg(in_kev)",
+    "btrim": "btrim(tag, 'a')",
+    "ceil": "ceil(1.5)",
+    "ceiling": "ceiling(1.5)",
+    "char_length": "char_length(tag)",
+    "character_length": "character_length(tag)",
+    "charindex": "charindex('a', tag)",
+    "count": "count(distinct tag) filter (where tag in ('a', 'b'))",
+    "current_date": "current_date",
+    "current_timestamp": "current_timestamp(0)",
+    "date_from_parts": "date_from_parts(2024, 1, 31)",
+    "date_part": "date_part('day', created)",
+    "date_to_date_str": "date_to_date_str(created)",
+    "date_trunc": "date_trunc('day', created, 'UTC')",
+    "datefromparts": "datefromparts(2024, 1, 31)",
+    "every": "every(in_kev)",
+    "exploding_generate_series": "exploding_generate_series(1, 5, 1, 'UTC')",
+    "extract": "extract(epoch from created)",
+    "first_value": "first_value(tag) over (partition by tag, created order by tag, created)",
+    "floor": "floor(1.5)",
+    "generate_series": "generate_series(created, now(), interval '1 day', 'UTC')",
+    "group_concat": "group_concat(tag, ',')",
+    "instr": "instr(tag, 'a')",
+    "json_extract": "json_extract(top_types, '$.a')",
+    "json_extract_scalar": "json_extract_scalar(top_types, '$.a')",
+    "jsonb_agg": "jsonb_agg(tag)",
+    "jsonb_array_elements": "jsonb_array_elements(top_types)",
+    "jsonb_array_elements_text": "jsonb_array_elements_text(top_types)",
+    "jsonb_array_length": "jsonb_array_length(top_types)",
+    "jsonb_each": "jsonb_each(top_types)",
+    "jsonb_each_text": "jsonb_each_text(top_types)",
+    "jsonb_object_keys": "jsonb_object_keys(top_types)",
+    "jsonb_typeof": "jsonb_typeof(top_types)",
+    "lag": "lag(tag, 1, 'x') over (order by tag)",
+    "last_value": "last_value(tag) over (order by tag, created)",
+    "lcase": "lcase(tag)",
+    "lead": "lead(tag, 1, 'x') over (order by tag)",
+    "left": "left(tag, 2)",
+    "len": "len(tag, 'UTF8')",
+    "length": "length(tag, 'UTF8')",
+    "locate": "locate('a', tag)",
+    "logical_and": "logical_and(in_kev)",
+    "logical_or": "logical_or(in_kev)",
+    "lower": "lower(tag)",
+    "ltrim": "ltrim(tag, 'a')",
+    "make_date": "make_date(2024, 1, 31)",
+    "max": "max(coalesce(pulse_count, 1, 2))",
+    "min": "min((select 1 order by 1, 1))",
+    "mod": "mod(5, 3)",
+    "now": "now()",
+    "ntile": "ntile(4) over (order by tag)",
+    "nullif": "nullif(tag, 'a')",
+    "percentile_cont": "percentile_cont(array[0.5, 0.9]) within group (order by pulse_count)",
+    "percentile_disc": "percentile_disc(0.5) within group (order by pulse_count)",
+    "position": "position('a' in tag)",
+    "pow": "pow(2, 3)",
+    "power": "power(2, 3)",
+    "regexp_i_like": "regexp_i_like(tag, 'a')",
+    "regexp_like": "regexp_like(tag, 'a', 'i')",
+    "replace": "replace(tag, 'a', 'b')",
+    "right": "right(tag, 2)",
+    "round": "round(1.234, 2)",
+    "row_number": "row_number() over (partition by tag, created)",
+    "rtrim": "rtrim(tag, 'a')",
+    "split_part": "split_part(tag, '-', 1)",
+    "sqrt": "sqrt(4)",
+    "str_position": "str_position(tag, 'a')",
+    "string_agg": "string_agg(tag, ',' order by tag, created)",
+    "strpos": "strpos(tag, 'a')",
+    "substr": "substr(tag, 1, 2)",
+    "substring": "substring(tag, 1, 2)",
+    "sum": "sum(pulse_count)",
+    "time_to_time_str": "time_to_time_str(created)",
+    "timestamp_trunc": "timestamp_trunc(created, day, 'UTC')",
+    "to_char": "to_char(created, 'YYYY')",
+    "trim": "trim(tag, 'a')",
+    "trunc": "trunc(1.234, 2)",
+    "truncate": "truncate(1.234, 2)",
+    "ts_or_ds_to_date_str": "ts_or_ds_to_date_str(created)",
+    "ucase": "ucase(tag)",
+    "upper": "upper(tag)",
+}
+
+
+def test_every_function_with_a_maximum_has_a_full_call() -> None:
+    assert _FULL_CALLS.keys() == guard._MAX_ARGUMENTS.keys()
+
+
+@pytest.mark.parametrize("call", _FULL_CALLS.values(), ids=_FULL_CALLS.keys())
+def test_call_with_the_most_arguments_is_accepted(call: str) -> None:
+    _accepted(f"select {call} from marts.mart_top_pulses")
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        # Commas in an array, a subquery or a keyword form don't split arguments, and
+        # these functions take any number of them.
+        (
+            "select coalesce(tag, 'a', 'b', 'c') from marts.mart_threat_tags",
+            f"SELECT COALESCE(tag, 'a', 'b', 'c') FROM marts.mart_threat_tags {_CAPPED}",
+        ),
+        ("select greatest(1, 2, 3, 4)", f"SELECT GREATEST(1, 2, 3, 4) {_CAPPED}"),
+        (
+            "select substring(tag from 1 for 2) from marts.mart_threat_tags",
+            f"SELECT SUBSTRING(tag FROM 1 FOR 2) FROM marts.mart_threat_tags {_CAPPED}",
+        ),
+        (
+            "select substring('a', case when 1 is distinct from 2 then 1 end)",
+            "SELECT SUBSTRING('a' FROM CASE WHEN 1 IS DISTINCT FROM 2 THEN 1 END) " + _CAPPED,
+        ),
+        (
+            "select trim(leading 'b' from 'a')",
+            f"SELECT TRIM(LEADING 'b' FROM 'a') {_CAPPED}",
+        ),
+        # A CTE or a table alias with a column list isn't a call.
+        (
+            "with round(a, b, c) as (select 1, 2, 3) select a from round",
+            f"WITH round(a, b, c) AS (SELECT 1, 2, 3) SELECT a FROM round {_CAPPED}",
+        ),
+        (
+            "select * from (values (1, 2, 3)) length(a, b, c)",
+            f"SELECT * FROM (VALUES (1, 2, 3)) AS length(a, b, c) {_CAPPED}",
+        ),
+        ("select 1::numeric(10, 2)", f"SELECT CAST(1 AS DECIMAL(10, 2)) {_CAPPED}"),
+    ],
+)
+def test_commas_that_are_not_surplus_arguments_are_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot reads 10 ::interval '1.5 hour' as a size and its unit.
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "limit 1::numeric(10 ::interval '1.5 hour', 2)::int",
+            id="interval-in-the-outer-limit",
+        ),
+        pytest.param("select tag::varchar(10 char) from marts.mart_threat_tags", id="size-unit"),
+        # The precision is a modifier too; sqlglot drops one that isn't an integer.
+        pytest.param(
+            "select current_timestamp(interval '1.5 hour'), interval $$1.5$$ hour",
+            id="current_timestamp-precision",
+        ),
+        pytest.param("select current_timestamp('3')", id="current_timestamp-string-precision"),
+    ],
+)
+def test_type_modifier_that_is_not_integers_is_refused(sql: str) -> None:
+    assert _reason(sql) == "type modifier must be integer literals"
+
+
+@pytest.mark.parametrize(
     ("cast", "type_name"),
     [
         ("'raw.pulses'::regclass", "regclass"),
@@ -891,6 +1134,11 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
             "rendering changes an interval literal: '1f day'",
             id="field-word-after-a-hexadecimal-number",
         ),
+        pytest.param(
+            "select interval $$1$$ day",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-dollar-quoted-interval",
+        ),
         # The same quoted "day" after a dollar-quoted interval string.
         pytest.param(
             'select interval $$1$$ "day"',
@@ -1054,6 +1302,9 @@ def test_to_char_format_that_is_not_one_string_literal_is_refused(sql: str) -> N
         # A field word after AS is a column label to Postgres too, and a number
         # with no field word after it stays a number beside an interval.
         pytest.param("select 2 as day", f"SELECT 2 AS day {_CAPPED}", id="number-as-field-word"),
+        pytest.param(
+            'select 2 "day"', f'SELECT 2 AS "day" {_CAPPED}', id="quoted-label-after-a-number"
+        ),
         pytest.param(
             "select created - interval '1' day * 2 from marts.mart_top_pulses",
             f"SELECT created - INTERVAL '1 DAY' * 2 FROM marts.mart_top_pulses {_CAPPED}",
