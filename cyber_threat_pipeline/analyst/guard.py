@@ -60,8 +60,11 @@ The rules, in order:
    modifier (the ``(10, 2)`` of ``numeric(10, 2)``) must be integer literals,
    each of them plain, quoted or in one pair of parentheses: sqlglot drops other
    text there, as it does a surplus argument. Those of ``current_timestamp(3)``
-   and ``json(3)`` must be plain, and are read from the text's tokens, since
-   sqlglot drops them as it parses.
+   and ``json(3)`` must be plain, read from the text's tokens: sqlglot keeps
+   current_timestamp's argument in its tree and writes it back when it is an
+   integer (``CURRENT_TIMESTAMP(3)``), but drops any other as it writes
+   (``current_timestamp(interval '1.5 hour')`` becomes ``CURRENT_TIMESTAMP``),
+   and it drops json's modifier as it parses.
 7. Identifiers are first normalized the way Postgres folds them (unquoted names
    to lower case; quoted ones stay as written), so sqlglot's scope analysis
    matches a CTE reference the way Postgres does. Every table that isn't a CTE
@@ -372,8 +375,10 @@ _MAX_ARGUMENTS: dict[str, int] = {
     for name in names.split()
 }
 
-# What sqlglot drops a type modifier of as it parses, so that the tree can't show
-# it: current_timestamp's one argument is its type's precision.
+# What sqlglot may drop a type modifier of, so it is read from the tokens:
+# current_timestamp's one argument is its type's precision, which the tree keeps
+# but sqlglot writes only when it is an integer, and json's modifier never reaches
+# the tree.
 _DROPPED_MODIFIERS = frozenset({"current_timestamp", "json"})
 
 _CAST_TYPES: frozenset[DType] = frozenset(
