@@ -56,7 +56,7 @@ The rules, in order:
    and drops the smaller units (``interval '1.5' hour`` is 1 hour,
    ``interval '36 hours' day`` is 0), while the rendering keeps them, either
    inside the string (``'1.5 HOUR'`` is 1:30) or with the word written as a
-   column alias (``INTERVAL '36 HOURS' AS day``). Two more field-word cases
+   column alias (``INTERVAL '36 HOURS' AS day``). Three more field-word cases
    are refused outright, not compared: the comparison counts literals with no
    position, so an interval only the rendering has (``interval ('12') hour``
    becomes ``INTERVAL '12 HOUR'``) could cancel one only the model's text has.
@@ -66,13 +66,16 @@ The rules, in order:
    sqlglot writes ``now() + '1' day`` as ``'1' AS day`` (1 second), and folds
    a second string after an interval's field word into a second interval, so
    ``now() - interval '1' day '1' hour`` runs as now minus 23 hours
-   (``INTERVAL '1 DAY' + INTERVAL '1 HOUR'``). Second, a quoted field word
-   after an interval string: Postgres reads ``interval '1' "day"`` as an
-   interval and a column alias, while sqlglot reads ``"day"`` as the unit;
-   only an unquoted word is a field word. A to_char format must be one plain
-   string literal, checked on the tree: sqlglot converts strings nested
-   anywhere in that argument (``('%Y')``, ``'%Y'::text``,
-   ``coalesce('%Y', ...)``), where the tokens can't show it.
+   (``INTERVAL '1 DAY' + INTERVAL '1 HOUR'``). Second, an unquoted field word
+   after a number, which Postgres rejects the same way: sqlglot writes
+   ``interval '1' day + 2 hour`` as ``INTERVAL '1 DAY' + 2 AS hour``, and
+   ``current_date - 7 day`` would run. Third, a quoted field word after a
+   plain or dollar-quoted interval string: Postgres reads
+   ``interval '1' "day"`` as an interval and a column alias, while sqlglot
+   reads ``"day"`` as the unit; only an unquoted word is a field word. A
+   to_char format must be one plain string literal, checked on the tree:
+   sqlglot converts strings nested anywhere in that argument (``('%Y')``,
+   ``'%Y'::text``, ``coalesce('%Y', ...)``), where the tokens can't show it.
 
 Postgres reads attribute notation ``t.f`` as the function call ``f(t)``, while
 sqlglot parses it as a column, so the function allow-list doesn't see it. That
@@ -510,6 +513,8 @@ def _check_stable(rendering: str) -> None:
 
 _INTERVAL_FIELDS = frozenset({"year", "month", "day", "hour", "minute", "second"})
 _STRINGS = frozenset({TokenType.STRING, TokenType.HEREDOC_STRING})
+# 0x1F has a token kind of its own. X'1F' shares it, but rule 4 refuses that one.
+_NUMBERS = frozenset({TokenType.NUMBER, TokenType.HEX_STRING})
 
 
 def _check_literals(text: str, rendering: str) -> None:
@@ -539,7 +544,7 @@ def _literals(sql: str) -> list[tuple[str, str]]:
         if (
             token.token_type is TokenType.INTERVAL
             and following[:1]
-            and (following[0].token_type is TokenType.STRING)
+            and following[0].token_type in _STRINGS
         ):
             if (
                 len(following) > 1
@@ -550,7 +555,10 @@ def _literals(sql: str) -> list[tuple[str, str]]:
                 # sqlglot as the unit. Refused outright, not compared, so no
                 # other literal can cancel it (rule 9 in the module docstring).
                 raise _Refused(_changed(("an interval literal", _folded(following[0].text))))
-            found.append(_interval_literal(following[0], following[1:]))
+            # A dollar-quoted interval string isn't counted, so the plain one the
+            # rendering writes for it has no match here.
+            if following[0].token_type is TokenType.STRING:
+                found.append(_interval_literal(following[0], following[1:]))
         elif (
             token.token_type in _STRINGS
             and not (i > 0 and tokens[i - 1].token_type is TokenType.INTERVAL)
@@ -562,6 +570,11 @@ def _literals(sql: str) -> list[tuple[str, str]]:
             # compared, so no other literal can cancel it (rule 9 in the module
             # docstring).
             raise _Refused(_changed(_interval_literal(token, following[:1])))
+        elif token.token_type in _NUMBERS and following[:1] and _is_field_word(following[0]):
+            # current_date - 7 day: Postgres rejects the text, the rendering runs
+            # (7 AS day). Refused outright like the string above.
+            literal = _folded(f"{token.text} {following[0].text}")
+            raise _Refused(_changed(("an interval literal", literal)))
         elif (
             token.text.lower() == "to_char"
             and following[:1]
