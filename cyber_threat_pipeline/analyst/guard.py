@@ -19,6 +19,9 @@ The rules, in order:
    row locks and every other statement are refused by absence. E'' and U&''
    strings are refused by name: sqlglot writes E-strings back without escaping
    their backslashes, so a rendering could turn the rest of a string into SQL.
+   A number must be plain decimal, read from the text's tokens: Postgres 16 and
+   later read ``0x1F``, ``0o17`` and ``1_000`` as numbers and 15 rejects them,
+   as both reject ``2days``, while sqlglot writes ``0o17`` as ``0 AS o17``.
 5. A typed function must be on ``_FUNCTIONS``, and an ``Anonymous`` one's
    lower-cased name on ``_FUNCTION_NAMES``. A schema-qualified function call is
    refused. A function in FROM is checked here, as a function. A call may have
@@ -352,6 +355,7 @@ _CAST_TYPES: frozenset[DType] = frozenset(
 _INTEGER = re.compile(r"[0-9]+")
 _SIGNED_INTEGER = re.compile(r"[+-]?[0-9]+")
 _PLAIN_WORD = re.compile(r"[A-Za-z_]+")
+_DECIMAL = re.compile(r"[0-9]+\.?[0-9]*([Ee][+-]?[0-9]+)?")
 
 _OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET})
 _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
@@ -502,7 +506,7 @@ def _plain_integer(node: exp.Expr) -> bool:
 
 
 def _check_written(text: str, tree: exp.Expr) -> None:
-    """Rules 5 and 6 on the text's tokens: what sqlglot drops as it parses."""
+    """Rules 4-6 on the text's tokens: what sqlglot drops or rewrites as it parses."""
     tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
     # round(a, b, c) in WITH round(a, b, c) AS (...), or after a table, is an alias
     # with its columns, not a call.
@@ -512,6 +516,12 @@ def _check_written(text: str, tree: exp.Expr) -> None:
         if alias.this is not None and alias.args.get("columns")
     }
     for i, token in enumerate(tokens):
+        written = text[token.start : token.end + 1]
+        if _INTEGER.match(written):
+            # 0o17 is two tokens, 0 and o17: take the rest of the word too.
+            written += re.split(r"\W", text[token.end + 1 :], maxsplit=1)[0]
+            if not _DECIMAL.fullmatch(written):
+                raise _Refused(f"number must be plain decimal: {written!r}")
         name = token.text.lower()
         if (
             name in _MAX_ARGUMENTS

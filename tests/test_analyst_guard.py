@@ -616,6 +616,31 @@ def test_type_modifier_that_is_not_integers_is_refused(sql: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("sql", "number"),
+    [
+        # Postgres 16 and later read these as numbers and 15 rejects them, while
+        # sqlglot writes 0o17 as 0 AS o17.
+        pytest.param("select 0x1F", "0x1F", id="hexadecimal"),
+        pytest.param("select 0o17", "0o17", id="octal"),
+        pytest.param("select 100 - 0o17", "0o17", id="octal-in-arithmetic"),
+        pytest.param("select 1_000", "1_000", id="underscore"),
+        pytest.param("select current_date - 0x1F days", "0x1F", id="hexadecimal-and-a-label"),
+        pytest.param(
+            "select now() - interval '1' day + 1_000 years", "1_000", id="underscore-and-a-label"
+        ),
+        # Postgres 15 and later reject a number run into a word.
+        pytest.param("select 'é', 2days", "2days", id="number-run-into-a-word"),
+    ],
+)
+def test_number_that_is_not_plain_decimal_is_refused(sql: str, number: str) -> None:
+    assert _reason(sql) == f"number must be plain decimal: '{number}'"
+
+
+def test_binary_number_is_refused_by_its_class() -> None:
+    assert _reason("select 0b101") == "syntax not allowed: BitString"
+
+
+@pytest.mark.parametrize(
     ("cast", "type_name"),
     [
         ("'raw.pulses'::regclass", "regclass"),
@@ -1128,10 +1153,9 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
             "rendering changes an interval literal: '2 day'",
             id="field-word-after-a-number-and-a-column",
         ),
-        # sqlglot 30.40.0 reads 0x1F as the number 31, from a token of its own kind.
         pytest.param(
             "select current_date - 0x1F day",
-            "rendering changes an interval literal: '1f day'",
+            "number must be plain decimal: '0x1F'",
             id="field-word-after-a-hexadecimal-number",
         ),
         pytest.param(
