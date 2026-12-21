@@ -1289,6 +1289,55 @@ def test_limit_offset_or_fetch_without_a_count_is_refused(sql: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # Postgres rejects LIMIT a, b; sqlglot runs a query's as LIMIT b OFFSET a.
+        pytest.param("select tag from marts.mart_threat_tags limit 1, 2", id="two-numbers"),
+        # sqlglot reads in as the count, which the outer cap then replaces.
+        pytest.param("select tag from marts.mart_threat_tags limit 5, in", id="in-as-the-count"),
+        pytest.param("select tag from marts.mart_threat_tags limit 1+1, 2", id="an-expression"),
+        pytest.param(
+            "select * from (select tag from marts.mart_threat_tags limit 1, 2) s",
+            id="in-a-subquery",
+        ),
+        pytest.param("values (1), (2) limit 1, 2", id="after-values"),
+        pytest.param("select exists(select 1 limit 1, 2)", id="in-a-query-in-a-call"),
+        # In a call's argument sqlglot keeps it as written; Postgres takes no LIMIT there.
+        pytest.param("select coalesce(tag limit 1, 2) from marts.mart_threat_tags", id="in-a-call"),
+    ],
+)
+def test_comma_after_a_limit_count_is_refused(sql: str) -> None:
+    assert _reason(sql) == "comma after a LIMIT count"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        # A comma after the parenthesis that holds the LIMIT is the outer query's.
+        pytest.param(
+            "with a as (select 1 as x limit 1), b as (select 2 as y) select * from a, b",
+            f"WITH a AS (SELECT 1 AS x LIMIT 1), b AS (SELECT 2 AS y) SELECT * FROM a, b {_CAPPED}",
+            id="after-a-cte",
+        ),
+        pytest.param(
+            "select (select 1 limit 1), 2",
+            f"SELECT (SELECT 1 LIMIT 1), 2 {_CAPPED}",
+            id="after-a-scalar-subquery",
+        ),
+        pytest.param(
+            "select * from (select tag from marts.mart_threat_tags limit 1) a, "
+            "marts.mart_top_pulses p",
+            "SELECT * FROM (SELECT tag FROM marts.mart_threat_tags LIMIT 1) AS a, "
+            f"marts.mart_top_pulses AS p {_CAPPED}",
+            id="after-a-subquery-in-from",
+        ),
+    ],
+)
+def test_comma_after_a_closed_limit_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
     ("sql", "rendering"),
     [
         # A VALUES list takes ORDER BY, LIMIT, OFFSET and FETCH FIRST, and a clause

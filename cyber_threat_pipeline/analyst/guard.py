@@ -35,7 +35,10 @@ The rules, in order:
    the end of the text): Postgres takes neither, while sqlglot drops the comma
    or supplies the count and attaches the clause to what came before
    (``values ('a'), where ('b')`` becomes ``VALUES ('a') WHERE ('b')``, and
-   ``values ('a'), ('b') fetch`` returns one row).
+   ``values ('a'), ('b') fetch`` returns one row). So is a comma after a
+   LIMIT's count, at the LIMIT's own depth: Postgres rejects ``limit 1, 2``,
+   and sqlglot runs a query's as ``LIMIT 2 OFFSET 1``. That one is checked
+   after rule 8, so a reason the rendering gives comes first.
    The pipe operator ``|>`` is refused: Postgres has none, and sqlglot folds
    the query before it into a CTE and drops what the pipe's SELECT reads.
 4. Every node's class must be on an allow-list, so writes, DDL, SELECT INTO,
@@ -558,6 +561,7 @@ def check(text: str) -> Checked | Refusal:
         rendering = _render(tree, tables)
         _check_stable(rendering)
         _check_literals(text, rendering)
+        _check_limit_commas(text, tree)
         _check_interval_strings(text, tree)
     except _Refused as refused:
         return Refusal(str(refused))
@@ -754,6 +758,27 @@ def _check_clause_words(kinds: list[TokenType]) -> None:
             raise _Refused("LIMIT, OFFSET or FETCH without a count")
     if kinds and kinds[-1] in _COUNTED:
         raise _Refused("LIMIT, OFFSET or FETCH without a count")
+
+
+def _check_limit_commas(text: str, tree: exp.Expr) -> None:
+    """Rule 3, checked after rule 8: no comma after a LIMIT's count.
+
+    Postgres rejects LIMIT a, b, and sqlglot runs a query's as LIMIT b OFFSET a. It
+    runs after the rendering's checks, so a reason they give comes first.
+    """
+    tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
+    # For each open parenthesis or bracket, whether a LIMIT has come at its depth: a
+    # comma there, before it closes, follows the LIMIT's count.
+    limits = [False]
+    for kind in _clause_kinds(tokens, _has_straight_join(tree)):
+        if kind in _OPENING:
+            limits.append(False)
+        elif kind in _CLOSING:
+            limits.pop()
+        elif kind is TokenType.LIMIT:
+            limits[-1] = True
+        elif kind is TokenType.COMMA and limits[-1]:
+            raise _Refused("comma after a LIMIT count")
 
 
 def _has_straight_join(tree: exp.Expr) -> bool:
