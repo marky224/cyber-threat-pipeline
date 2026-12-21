@@ -970,6 +970,10 @@ def test_regexp_like_the_rendering_groups_alike_is_accepted(call: str, rendering
             "select * from marts.mart_threat_tags t straight_join from raw.pulses values (1)",
             id="after-straight-join",
         ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t left straight_join from raw.pulses values (1)",
+            id="after-left-straight-join",
+        ),
         # sqlglot reads a comma after any clause as a join, and Postgres takes no FROM
         # right after a comma, not even a select list's own.
         pytest.param(
@@ -1091,6 +1095,69 @@ def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
             "select apply from (select 1 as apply) t",
             f"SELECT apply FROM (SELECT 1 AS apply) AS t {_CAPPED}",
             id="apply-as-a-column",
+        ),
+        # Nor STRAIGHT_JOIN, and sqlglot reads it as a name where its tree has no such join.
+        pytest.param(
+            "select tag straight_join from marts.mart_threat_tags",
+            f"SELECT tag AS straight_join FROM marts.mart_threat_tags {_CAPPED}",
+            id="straight-join-as-a-label",
+        ),
+        pytest.param(
+            "select count(*) straight_join from marts.mart_threat_tags",
+            f"SELECT COUNT(*) AS straight_join FROM marts.mart_threat_tags {_CAPPED}",
+            id="straight-join-as-a-call-label",
+        ),
+        pytest.param(
+            "select tag, pulse_count straight_join from marts.mart_threat_tags",
+            f"SELECT tag, pulse_count AS straight_join FROM marts.mart_threat_tags {_CAPPED}",
+            id="straight-join-as-the-second-label",
+        ),
+        pytest.param(
+            "select straight_join from (select 1 as straight_join) t",
+            f"SELECT straight_join FROM (SELECT 1 AS straight_join) AS t {_CAPPED}",
+            id="straight-join-as-a-column",
+        ),
+        pytest.param(
+            "select straight_join from (select 1 as straight_join) t where 1 in (select 1)",
+            "SELECT straight_join FROM (SELECT 1 AS straight_join) AS t "
+            f"WHERE 1 IN (SELECT 1) {_CAPPED}",
+            id="straight-join-as-a-column-before-in",
+        ),
+        pytest.param(
+            "with c as (select 1 as straight_join) select straight_join from c",
+            f"WITH c AS (SELECT 1 AS straight_join) SELECT straight_join FROM c {_CAPPED}",
+            id="straight-join-as-a-cte-column",
+        ),
+        pytest.param(
+            "select trim(straight_join from tag) "
+            "from (select 'a' as straight_join, 'abca' as tag) t",
+            "SELECT TRIM(straight_join FROM tag) "
+            f"FROM (SELECT 'a' AS straight_join, 'abca' AS tag) AS t {_CAPPED}",
+            id="straight-join-in-trim",
+        ),
+        pytest.param(
+            "select t.a, straight_join from (select 1 as a, 2 as straight_join) t",
+            f"SELECT t.a, straight_join FROM (SELECT 1 AS a, 2 AS straight_join) AS t {_CAPPED}",
+            id="straight-join-after-a-comma",
+        ),
+        pytest.param(
+            "select * from (select tag straight_join from marts.mart_threat_tags) s",
+            "SELECT * FROM (SELECT tag AS straight_join FROM marts.mart_threat_tags) AS s "
+            f"{_CAPPED}",
+            id="straight-join-as-a-label-in-a-subquery",
+        ),
+        pytest.param(
+            "with c as (select tag straight_join from marts.mart_threat_tags) select * from c",
+            "WITH c AS (SELECT tag AS straight_join FROM marts.mart_threat_tags) "
+            f"SELECT * FROM c {_CAPPED}",
+            id="straight-join-as-a-label-in-a-cte",
+        ),
+        pytest.param(
+            "select tag from marts.mart_threat_tags "
+            "where tag in (select tag straight_join from marts.mart_threat_tags)",
+            "SELECT tag FROM marts.mart_threat_tags "
+            f"WHERE tag IN (SELECT tag AS straight_join FROM marts.mart_threat_tags) {_CAPPED}",
+            id="straight-join-as-a-label-in-in",
         ),
     ],
 )

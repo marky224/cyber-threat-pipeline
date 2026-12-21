@@ -18,19 +18,22 @@ The rules, in order:
    FROM, read from the text's tokens: Postgres has no such query, while sqlglot
    moves the FROM after a SELECT, or drops it, with the tables and any literal
    in it, when a VALUES, TABLE or parenthesized query follows. A FROM counts
-   where a query starts, and where a table goes: after FROM, JOIN,
-   STRAIGHT_JOIN, LATERAL, OUTER or CROSS APPLY, or any comma. Postgres takes
-   no FROM right after a comma, not even a select list's own (``select tag,
-   from t``), while sqlglot reads a comma after any clause as a join
-   (``select 1 where true, from raw.pulses r (select 1) u`` keeps only the
-   parenthesized query). A word after AS or a dot is a name there
-   (``t.union``, ``1 as from``), and so is ``apply`` alone; the FROM of
-   IS [NOT] DISTINCT FROM is an operator. Read the same way, a comma right
-   before WHERE, GROUP BY, HAVING, WINDOW, ORDER BY, LIMIT, OFFSET, FETCH,
-   UNION, EXCEPT or INTERSECT is refused, and so is a LIMIT, OFFSET or FETCH
-   with no count after it (a comma, a ``)``, the last ``;`` or the end of the
-   text): Postgres takes neither, while sqlglot drops the comma or supplies
-   the count and attaches the clause to what came before
+   where a query starts, and where a table goes: after FROM, JOIN, LATERAL,
+   OUTER or CROSS APPLY, any comma, or STRAIGHT_JOIN where sqlglot's tree has
+   such a join. Postgres takes no FROM right after a comma, not even a select
+   list's own (``select tag, from t``), while sqlglot reads a comma after any
+   clause as a join (``select 1 where true, from raw.pulses r (select 1) u``
+   keeps only the parenthesized query). A word after AS or a dot is a
+   name there (``t.union``, ``1 as from``), but not a ``(``, ``*`` or comma,
+   which sqlglot reads as itself after an AS with no name. ``apply``
+   alone is a name, and so is ``straight_join`` where the tree has no such
+   join: Postgres has neither word (``select tag straight_join from t`` names
+   a column). The FROM of IS [NOT] DISTINCT FROM is an operator. Read the same
+   way, a comma right before WHERE, GROUP BY, HAVING, WINDOW, ORDER BY, LIMIT,
+   OFFSET, FETCH, UNION, EXCEPT or INTERSECT is refused, and so is a LIMIT,
+   OFFSET or FETCH with no count after it (a comma, a ``)``, the last ``;`` or
+   the end of the text): Postgres takes neither, while sqlglot drops the comma
+   or supplies the count and attaches the clause to what came before
    (``values ('a'), where ('b')`` becomes ``VALUES ('a') WHERE ('b')``, and
    ``values ('a'), ('b') fetch`` returns one row).
    The pipe operator ``|>`` is refused: Postgres has none, and sqlglot folds
@@ -427,7 +430,8 @@ _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET})
 _AFTER_NAME = _OPENING | {TokenType.DOT}
 _KEYWORDS = frozenset({TokenType.FROM, TokenType.FOR})
 # Where sqlglot reads a table, or a query with no parentheses of its own. STRAIGHT_JOIN
-# is a join by itself to sqlglot's parser, with or without JOIN after it.
+# is a join by itself to sqlglot's parser, with or without JOIN after it, but only
+# where its tree has one: elsewhere the word is a name (_clause_kinds).
 _TABLE_STARTS = frozenset(
     {
         TokenType.FROM,
@@ -673,7 +677,7 @@ def _integer_modifier(node: exp.Expr) -> bool:
 def _check_written(text: str, tree: exp.Expr) -> None:
     """Rules 3-6 on the text's tokens: what sqlglot drops or rewrites as it parses."""
     tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
-    kinds = _clause_kinds(tokens)
+    kinds = _clause_kinds(tokens, _has_straight_join(tree))
     _check_leading_from(tokens, kinds)
     _check_clause_words(kinds)
     # round(a, b, c) in WITH round(a, b, c) AS (...), or after a table, is an alias
@@ -752,18 +756,28 @@ def _check_clause_words(kinds: list[TokenType]) -> None:
         raise _Refused("LIMIT, OFFSET or FETCH without a count")
 
 
-def _clause_kinds(tokens: list[Token]) -> list[TokenType]:
+def _has_straight_join(tree: exp.Expr) -> bool:
+    return any(join.args.get("kind") == "STRAIGHT_JOIN" for join in tree.find_all(exp.Join))
+
+
+def _clause_kinds(tokens: list[Token], straight_joins: bool) -> list[TokenType]:
     """Each token's kind as rule 3 reads it.
 
     A word after AS or a dot is a name (VAR), and so is APPLY unless OUTER or CROSS
-    comes before it (Postgres has no APPLY; sqlglot reads only those two as a join).
-    IS [NOT] DISTINCT FROM's FROM starts no clause, so it is a VAR too.
+    comes before it (Postgres has no APPLY; sqlglot reads only those two as a join),
+    and STRAIGHT_JOIN unless sqlglot's tree has such a join (``straight_joins``):
+    Postgres has no such word either, and sqlglot reads it as a name where its tree
+    has none. IS [NOT] DISTINCT FROM's FROM starts no clause, so it is a VAR too.
     """
     kinds: list[TokenType] = []
     for token in tokens:
         kind = token.token_type
-        name = (kinds[-1:] != [] and kinds[-1] in _NAME_MARKERS and kind not in _AFTER_MARKER) or (
-            kind is TokenType.APPLY and kinds[-1:] not in ([TokenType.OUTER], [TokenType.CROSS])
+        name = (
+            (kinds[-1:] != [] and kinds[-1] in _NAME_MARKERS and kind not in _AFTER_MARKER)
+            or (
+                kind is TokenType.APPLY and kinds[-1:] not in ([TokenType.OUTER], [TokenType.CROSS])
+            )
+            or (kind is TokenType.STRAIGHT_JOIN and not straight_joins)
         )
         operator = kind is TokenType.FROM and (
             kinds[-2:] == [TokenType.IS, TokenType.DISTINCT]
