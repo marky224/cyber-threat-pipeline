@@ -567,7 +567,7 @@ def check(text: str) -> Checked | Refusal:
         rendering = _render(tree, tables)
         _check_stable(rendering)
         _check_literals(text, rendering)
-        _check_limit_commas(text, tree)
+        _check_limit_commas(text)
         _check_interval_strings(text, tree)
     except _Refused as refused:
         return Refusal(str(refused))
@@ -772,7 +772,7 @@ def _check_clause_words(kinds: list[TokenType]) -> None:
         raise _Refused("LIMIT, OFFSET or FETCH without a count")
 
 
-def _check_limit_commas(text: str, tree: exp.Expr) -> None:
+def _check_limit_commas(text: str) -> None:
     """Rule 3, checked after rule 8: no comma after a LIMIT's count.
 
     Postgres rejects LIMIT a, b, and sqlglot runs a query's as LIMIT b OFFSET a. It
@@ -780,9 +780,10 @@ def _check_limit_commas(text: str, tree: exp.Expr) -> None:
     """
     tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
     # For each open parenthesis or bracket, whether a LIMIT has come at its depth: a
-    # comma there, before it closes, follows the LIMIT's count.
+    # comma there, before it closes, follows the LIMIT's count. How STRAIGHT_JOIN
+    # reads doesn't matter here, so the tree isn't walked for it.
     limits = [False]
-    for kind in _clause_kinds(tokens, _has_straight_join(tree)):
+    for kind in _clause_kinds(tokens, straight_joins=False):
         if kind in _OPENING:
             limits.append(False)
         elif kind in _CLOSING:
