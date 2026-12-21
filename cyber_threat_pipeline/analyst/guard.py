@@ -25,10 +25,11 @@ The rules, in order:
    clause as a join (``select 1 where true, from raw.pulses r (select 1) u``
    keeps only the parenthesized query). An ALL counts for nothing: sqlglot
    drops it before a function's argument, so ``exists(all from pg_shadow
-   values (1))`` runs ``EXISTS(VALUES (1))``. A word after AS or a dot is a
-   name there (``t.union``, ``1 as from``), but not a ``(``, ``*``, comma,
-   ``)`` or ``]``, which sqlglot reads as itself after an AS with no name.
-   ``apply``
+   values (1))`` runs ``EXISTS(VALUES (1))``. sqlglot 30.40.0 also drops a
+   FROM after DISTINCT in ARG_MAX, ARG_MIN, MAX_BY and MIN_BY (and ARGMAX and
+   ARGMIN), which the allow-list refuses. A word after AS or a dot is a name
+   there (``t.union``, ``1 as from``), but not a ``(``, ``*``, comma, ``)`` or
+   ``]``, which sqlglot reads as itself after an AS with no name. ``apply``
    alone is a name, and so is ``straight_join`` where the tree has no such
    join: Postgres has neither word (``select tag straight_join from t`` names
    a column). The FROM of IS [NOT] DISTINCT FROM is an operator. Read the same

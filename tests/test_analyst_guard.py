@@ -1070,6 +1070,20 @@ def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
     assert _reason(sql) == "rendering drops a FROM clause"
 
 
+# sqlglot 30.40.0 drops a FROM after DISTINCT in ARG_MAX and its other names, too:
+# arg_max(distinct from pg_shadow values (1)) parses as ARG_MAX(DISTINCT VALUES (1)).
+# Rule 3 doesn't read it there; the allow-list refuses the function.
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param("select arg_max(distinct from pg_shadow values (1))", id="arg_max"),
+        pytest.param("select max_by(distinct from pg_shadow values (1))", id="max_by"),
+    ],
+)
+def test_from_after_distinct_in_arg_max_is_refused_by_the_allow_list(sql: str) -> None:
+    assert _reason(sql) == "function not allowed: ArgMax"
+
+
 @pytest.mark.parametrize(
     ("sql", "rendering"),
     [
