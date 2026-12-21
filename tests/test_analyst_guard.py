@@ -1377,6 +1377,30 @@ def test_limit_offset_or_fetch_without_a_count_is_refused(sql: str) -> None:
             "select tag from marts.mart_threat_tags limit (array[1, 2])[1], 2",
             id="after-a-subscripted-count",
         ),
+        # So does a "]" right after an AS with no name: sqlglot reads it as itself.
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit array[1 as][1], 2",
+            id="after-an-array-with-a-dangling-as",
+        ),
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit coalesce(array[1 as][1], 2), 3",
+            id="after-a-call-with-a-dangling-as",
+        ),
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit (array[1, 2])[1 as], 2",
+            id="after-a-subscript-with-a-dangling-as",
+        ),
+        pytest.param(
+            "values (1), (2) limit array[1 as][1], 2", id="after-values-with-a-dangling-as"
+        ),
+        pytest.param(
+            "select * from (select tag from marts.mart_threat_tags limit array[1 as][1], 2) s",
+            id="in-a-subquery-with-a-dangling-as",
+        ),
+        pytest.param(
+            "select exists(select 1 limit array[1 as][1], 2)",
+            id="in-a-query-in-a-call-with-a-dangling-as",
+        ),
     ],
 )
 def test_comma_after_a_limit_count_is_refused(sql: str) -> None:
