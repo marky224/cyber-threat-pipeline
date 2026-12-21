@@ -522,6 +522,10 @@ def test_function_in_from_is_refused_with_a_function_reason() -> None:
             "ltrim",
             id="ltrim-of-a-query-with-an-order-by",
         ),
+        # A subscript's "]" closes, so the commas after it split the arguments.
+        pytest.param(
+            "select round((array[1.5, 2.5])[1], 2, 3)", "round", id="round-after-a-subscript"
+        ),
     ],
 )
 def test_call_with_too_many_arguments_is_refused(sql: str, name: str) -> None:
@@ -759,6 +763,11 @@ def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
         pytest.param(
             "select 'x' || \"regexp_like\"(tag, 'a') from marts.mart_threat_tags",
             id="quoted-name",
+        ),
+        # regexp_i_like renders as ~*, which groups as ~ does.
+        pytest.param(
+            "select 'x' || regexp_i_like(tag, 'a') from marts.mart_threat_tags",
+            id="case-blind-call-right-of-a-concatenation",
         ),
         # Postgres rejects each of these texts, a boolean where it takes a number or
         # text, while each rendering groups another way: 1 + tag ~ 'a' is
@@ -1363,6 +1372,11 @@ def test_limit_offset_or_fetch_without_a_count_is_refused(sql: str) -> None:
         pytest.param("select exists(select 1 limit 1, 2)", id="in-a-query-in-a-call"),
         # In a call's argument sqlglot keeps it as written; Postgres takes no LIMIT there.
         pytest.param("select coalesce(tag limit 1, 2) from marts.mart_threat_tags", id="in-a-call"),
+        # A subscript's "]" closes, so the comma is at the LIMIT's depth.
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit (array[1, 2])[1], 2",
+            id="after-a-subscripted-count",
+        ),
     ],
 )
 def test_comma_after_a_limit_count_is_refused(sql: str) -> None:
