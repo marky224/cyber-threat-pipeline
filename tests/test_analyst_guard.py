@@ -974,6 +974,26 @@ def test_regexp_like_the_rendering_groups_alike_is_accepted(call: str, rendering
             "select * from marts.mart_threat_tags t left straight_join from raw.pulses values (1)",
             id="after-left-straight-join",
         ),
+        # sqlglot drops an ALL before a function's argument, so the FROM after it starts
+        # a query, or comes right after a comma.
+        pytest.param("select exists(all from pg_shadow values (1)) as x", id="after-all-in-exists"),
+        pytest.param("select count(all from pg_shadow values (1))", id="after-all-in-count"),
+        pytest.param(
+            "select coalesce(all from information_schema.tables values (1))",
+            id="after-all-in-coalesce",
+        ),
+        pytest.param(
+            "select exists(all from marts.mart_threat_tags values (1)) as x",
+            id="after-all-in-exists-with-a-mart",
+        ),
+        pytest.param("select max(all from pg_catalog.pg_authid values (1))", id="after-all-in-max"),
+        pytest.param(
+            "select exists(all from raw.pulses r join pg_shadow p on true values (1)) as x",
+            id="after-all-with-a-join",
+        ),
+        pytest.param(
+            "select coalesce(1, all from pg_shadow values (1))", id="after-a-comma-and-all"
+        ),
         # sqlglot reads a comma after any clause as a join, and Postgres takes no FROM
         # right after a comma, not even a select list's own.
         pytest.param(
@@ -1158,6 +1178,22 @@ def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
             "SELECT tag FROM marts.mart_threat_tags "
             f"WHERE tag IN (SELECT tag AS straight_join FROM marts.mart_threat_tags) {_CAPPED}",
             id="straight-join-as-a-label-in-in",
+        ),
+        # An ALL or DISTINCT a value follows starts no query.
+        pytest.param(
+            "select count(all tag) from marts.mart_threat_tags",
+            f"SELECT COUNT(tag) FROM marts.mart_threat_tags {_CAPPED}",
+            id="all-before-an-argument",
+        ),
+        pytest.param(
+            "select count(distinct tag) from marts.mart_threat_tags",
+            f"SELECT COUNT(DISTINCT tag) FROM marts.mart_threat_tags {_CAPPED}",
+            id="distinct-before-an-argument",
+        ),
+        pytest.param(
+            "select string_agg(distinct tag, ',') from marts.mart_threat_tags",
+            f"SELECT STRING_AGG(DISTINCT tag, ',') FROM marts.mart_threat_tags {_CAPPED}",
+            id="distinct-before-two-arguments",
         ),
     ],
 )

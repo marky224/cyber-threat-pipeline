@@ -23,7 +23,9 @@ The rules, in order:
    such a join. Postgres takes no FROM right after a comma, not even a select
    list's own (``select tag, from t``), while sqlglot reads a comma after any
    clause as a join (``select 1 where true, from raw.pulses r (select 1) u``
-   keeps only the parenthesized query). A word after AS or a dot is a
+   keeps only the parenthesized query). An ALL counts for nothing: sqlglot
+   drops it before a function's argument, so ``exists(all from pg_shadow
+   values (1))`` runs ``EXISTS(VALUES (1))``. A word after AS or a dot is a
    name there (``t.union``, ``1 as from``), but not a ``(``, ``*`` or comma,
    which sqlglot reads as itself after an AS with no name. ``apply``
    alone is a name, and so is ``straight_join`` where the tree has no such
@@ -720,8 +722,13 @@ def _check_leading_from(tokens: list[Token], kinds: list[TokenType]) -> None:
     # For each open parenthesis, what its query has started with: None while a
     # query can still start there, NULL where none can.
     heads: list[TokenType | None] = [None]
+    before: TokenType | None = None
     for i, kind in enumerate(kinds):
-        before = kinds[i - 1] if i > 0 else None
+        if kind is TokenType.ALL:
+            # sqlglot drops an ALL before a function's argument, so it leaves the
+            # query start open: exists(all from pg_shadow values (1)) runs
+            # EXISTS(VALUES (1)), and coalesce(1, all from ...) has a FROM after a comma.
+            continue
         if kind is TokenType.FROM and (
             heads[-1] in (None, TokenType.WITH)
             # Where a table goes. Postgres takes no FROM right after a comma, not
@@ -743,6 +750,7 @@ def _check_leading_from(tokens: list[Token], kinds: list[TokenType]) -> None:
             heads.append(TokenType.NULL if i > 0 and _read(tokens[i - 1]) == "trim" else None)
         elif kind is TokenType.R_PAREN:
             heads.pop()
+        before = kind
 
 
 def _check_clause_words(kinds: list[TokenType]) -> None:
