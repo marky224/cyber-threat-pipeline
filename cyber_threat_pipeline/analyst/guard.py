@@ -26,8 +26,8 @@ The rules, in order:
    keeps only the parenthesized query). An ALL counts for nothing: sqlglot
    drops it before a function's argument, so ``exists(all from pg_shadow
    values (1))`` runs ``EXISTS(VALUES (1))``. A word after AS or a dot is a
-   name there (``t.union``, ``1 as from``), but not a ``(``, ``*`` or comma,
-   which sqlglot reads as itself after an AS with no name. ``apply``
+   name there (``t.union``, ``1 as from``), but not a ``(``, ``*``, comma or
+   ``)``, which sqlglot reads as itself after an AS with no name. ``apply``
    alone is a name, and so is ``straight_join`` where the tree has no such
    join: Postgres has neither word (``select tag straight_join from t`` names
    a column). The FROM of IS [NOT] DISTINCT FROM is an operator. Read the same
@@ -450,9 +450,10 @@ _TABLE_STARTS = frozenset(
 _SET_OPERATORS = frozenset({TokenType.UNION, TokenType.INTERSECT, TokenType.EXCEPT})
 # A word after these is a name, even a reserved one (t.union, 1 as from).
 _NAME_MARKERS = frozenset({TokenType.ALIAS, TokenType.DOT})
-# What can follow one and is no name: WITH x AS (...), t.*, and a comma, which sqlglot
-# reads as one after a dangling AS (select 1 as, where true).
-_AFTER_MARKER = frozenset({TokenType.L_PAREN, TokenType.STAR, TokenType.COMMA})
+# What can follow one and is no name: WITH x AS (...), t.*, and a comma or a closing
+# parenthesis, which sqlglot reads as itself after an AS with no name (select 1 as,
+# where true; with x as (select 1 as) ...).
+_AFTER_MARKER = frozenset({TokenType.L_PAREN, TokenType.STAR, TokenType.COMMA, TokenType.R_PAREN})
 # Clause words Postgres never takes right after a comma (a comma then FROM is rule 3's
 # own case), and the ones that need a count after them.
 _CLAUSE_WORDS = frozenset(

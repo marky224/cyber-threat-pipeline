@@ -994,6 +994,24 @@ def test_regexp_like_the_rendering_groups_alike_is_accepted(call: str, rendering
         pytest.param(
             "select coalesce(1, all from pg_shadow values (1))", id="after-a-comma-and-all"
         ),
+        # A ")" right after an AS with no name closes its parenthesis.
+        pytest.param(
+            "with x as (select 1 as) from marts.mart_threat_tags select tag",
+            id="after-a-cte-that-ends-in-a-dangling-as",
+        ),
+        pytest.param(
+            "select * from (with x as (select 1 as) from marts.mart_threat_tags select tag) s",
+            id="after-a-cte-that-ends-in-a-dangling-as-in-a-subquery",
+        ),
+        pytest.param(
+            "with x as (select 1 as), y as (select 2 as) from marts.mart_threat_tags select tag",
+            id="after-two-ctes-that-end-in-a-dangling-as",
+        ),
+        pytest.param(
+            "with x as (select tag from marts.mart_threat_tags as) "
+            "from marts.mart_top_pulses select name",
+            id="after-a-cte-whose-table-ends-in-a-dangling-as",
+        ),
         # sqlglot reads a comma after any clause as a join, and Postgres takes no FROM
         # right after a comma, not even a select list's own.
         pytest.param(
@@ -1194,6 +1212,11 @@ def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
             "select string_agg(distinct tag, ',') from marts.mart_threat_tags",
             f"SELECT STRING_AGG(DISTINCT tag, ',') FROM marts.mart_threat_tags {_CAPPED}",
             id="distinct-before-two-arguments",
+        ),
+        pytest.param(
+            "with x as (select 1 as a) select a from x",
+            f"WITH x AS (SELECT 1 AS a) SELECT a FROM x {_CAPPED}",
+            id="cte-with-a-label",
         ),
     ],
 )
