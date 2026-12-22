@@ -3,7 +3,7 @@
 Pure tests, no database. Every hostile query is refused, and its reason is
 asserted. Every gold query and every acceptance case passes, with a rendering
 that is qualified (``marts.<name>``), capped (outer LIMIT at most 1,001) and
-stable. Some cases pin how sqlglot 30.21.0 reads a construct, so a sqlglot bump
+stable. Some cases pin how sqlglot 30.40.0 reads a construct, so a sqlglot bump
 that changes it fails here first.
 """
 
@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
 
 from cyber_threat_pipeline.analyst import guard
 from cyber_threat_pipeline.analyst.schema import MART_NAMES
@@ -40,7 +41,7 @@ def _accepted(sql: str) -> guard.Checked:
     return result
 
 
-# --- what sqlglot 30.21.0 returns (the guard's rules rest on these) ----------
+# --- what sqlglot 30.40.0 returns (the guard's rules rest on these) ----------
 
 
 def test_sqlglot_reads_a_trailing_semicolon_as_one_statement() -> None:
@@ -110,19 +111,19 @@ def test_statement_count_is_refused(sql: str, reason: str) -> None:
         ("begin", "Transaction"),
         ("commit", "Commit"),
         ("rollback", "Rollback"),
-        ("savepoint s", "Alias"),
+        ("savepoint s", "Command"),
         ("prepare p as select 1", "Command"),
         ("execute p", "Command"),
-        ("deallocate p", "Alias"),
-        ("listen c", "Alias"),
-        ("notify c", "Alias"),
-        ("unlisten c", "Alias"),
+        ("deallocate p", "Command"),
+        ("listen c", "Command"),
+        ("notify c", "Command"),
+        ("unlisten c", "Command"),
         ("lock table marts.mart_top_pulses", "Command"),
         ("vacuum", "Command"),
         ("analyze", "Analyze"),
         ("declare c cursor for select 1", "Command"),
         ("fetch next from c", "Command"),
-        ("discard all", "Alias"),
+        ("discard all", "Command"),
         ("load 'x'", "Command"),
         ("checkpoint", "Column"),
         ("refresh materialized view marts.mart_top_pulses", "Command"),
@@ -182,7 +183,16 @@ def test_text_at_the_size_limit_is_accepted() -> None:
 
 
 def test_deeply_nested_text_is_refused() -> None:
-    assert _reason("select " + "(" * 3000 + "1" + ")" * 3000) == "query is too deeply nested"
+    # sqlglot's parser turns its own RecursionError into a ParseError.
+    reason = _reason("select " + "(" * 3000 + "1" + ")" * 3000)
+    assert reason.startswith("parse error: Maximum recursion depth exceeded while parsing")
+
+
+def test_text_too_deep_to_render_is_refused() -> None:
+    # sqlglot parses 400 unary minus signs but overflows writing them back
+    # (a RecursionError in its generator); under pytest that holds from about
+    # 320 to 460 signs, and above that the parser raises its own error.
+    assert _reason("select " + "- " * 400 + "1") == "query is too deeply nested"
 
 
 # --- rule 7: tables --------------------------------------------------------------
@@ -234,13 +244,42 @@ def test_table_outside_the_marts_is_refused(table: str, reason_name: str) -> Non
     assert _reason(f"select * from {table}") == f"table not allowed: {reason_name}"
 
 
-def test_unicode_escaped_identifier_is_refused_as_a_parse_error() -> None:
-    assert _reason(r'select * from U&"\0072aw".pulses').startswith("parse error: ")
+def test_unicode_escaped_identifier_is_decoded_and_checked() -> None:
+    # sqlglot decodes U&"\0072aw" to "raw" and renders it as a plain quoted name.
+    assert _reason(r'select * from U&"\0072aw".pulses') == 'table not allowed: "raw".pulses'
 
 
 def test_table_in_a_values_subquery_is_checked() -> None:
     # sqlglot's scope analysis yields no scope for a VALUES statement.
     assert _reason("values ((select count(*) from raw.pulses))") == "table not allowed: raw.pulses"
+
+
+@pytest.mark.parametrize(
+    ("sql", "reason_name"),
+    [
+        # sqlglot reads the call as an empty schema, and the rendering writes marts
+        # over it, with any literal in it.
+        pytest.param(
+            "select * from floor(1).mart_threat_tags", "FLOOR(1).mart_threat_tags", id="schema"
+        ),
+        pytest.param(
+            "select * from lower(interval '1.5 hour').mart_threat_tags t, "
+            "(select interval $$1.5$$ hour) s",
+            "LOWER(INTERVAL '1.5 HOUR').mart_threat_tags",
+            id="schema-holding-an-interval",
+        ),
+        pytest.param(
+            "select * from floor(1).marts.mart_threat_tags",
+            "FLOOR(1).marts.mart_threat_tags",
+            id="catalog",
+        ),
+        pytest.param(
+            "with x as (select 1) select * from floor(1).x", "FLOOR(1).x", id="schema-of-a-cte"
+        ),
+    ],
+)
+def test_function_where_a_table_name_part_goes_is_refused(sql: str, reason_name: str) -> None:
+    assert _reason(sql) == f"table not allowed: {reason_name}"
 
 
 @pytest.mark.parametrize(
@@ -363,6 +402,1175 @@ def test_function_in_from_is_refused_with_a_function_reason() -> None:
 
 
 @pytest.mark.parametrize(
+    ("sql", "name"),
+    [
+        # sqlglot drops a surplus argument as it parses, so the rendering would run
+        # without it; a dropped interval would also cancel, in rule 9's comparison,
+        # one that only the rendering has.
+        pytest.param(
+            "select string_agg(created, 'YYYY', interval '1.5 hour', 1), interval $$1.5$$ hour "
+            "from marts.mart_top_pulses",
+            "string_agg",
+            id="string_agg-beside-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select string_agg(tag, ',', 1, 2) from marts.mart_threat_tags",
+            "string_agg",
+            id="string_agg",
+        ),
+        pytest.param(
+            "select * from (values (interval $$1.5$$ hour) "
+            "limit extract(day from now(interval '1.5 hour'))::int) t",
+            "now",
+            id="now-in-an-inner-limit",
+        ),
+        pytest.param(
+            "select now() - interval $$1.5$$ hour, now(interval '1.5 hour')",
+            "now",
+            id="now-beside-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "limit length(ltrim('a', 'b', interval '1.5 hour'))",
+            "ltrim",
+            id="ltrim-in-the-outer-limit",
+        ),
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "fetch first (length(rtrim('a', 'b', interval '1.5 hour'))) rows only",
+            "rtrim",
+            id="rtrim-in-a-fetch-count",
+        ),
+        pytest.param(
+            "select now(-1) over (partition by tag order by tag "
+            "rows between 1 preceding and current row) from marts.mart_threat_tags",
+            "now",
+            id="now-as-a-window-function",
+        ),
+        # sqlglot reads left's third argument as a flag and rewrites the second.
+        pytest.param(
+            "select left(tag, -2, 1) from marts.mart_threat_tags", "left", id="left-third-argument"
+        ),
+        pytest.param("select round(1.234, 2, 3)", "round", id="round"),
+        # A name Postgres doesn't have, which sqlglot writes as STRING_AGG.
+        pytest.param(
+            "select GROUP_CONCAT(tag, ',', interval '1.5 hour'), interval $$1.5$$ hour "
+            "from marts.mart_threat_tags",
+            "group_concat",
+            id="another-spelling-of-string_agg",
+        ),
+        # substring's keyword form takes one FROM and one FOR, and no comma.
+        pytest.param(
+            "select substring('a', 1 for interval '1.5 hour'), interval $$1.5$$ hour",
+            "substring",
+            id="substring-for-after-a-comma",
+        ),
+        pytest.param(
+            "select substring('a', 1, 2 from interval '1.5 hour'), interval $$1.5$$ hour",
+            "substring",
+            id="substring-from-after-a-comma",
+        ),
+        pytest.param(
+            "select substring('a' from interval '1.5 hour' from 1), interval $$1.5$$ hour",
+            "substring",
+            id="substring-from-twice",
+        ),
+        # sqlglot looks a name up in upper case, where these letters are I, S and ST.
+        pytest.param(
+            "select ltr\N{LATIN SMALL LETTER DOTLESS I}m('a','b',interval '1.5 hour'), "
+            "interval $$1.5$$ hour",
+            "ltrim",
+            id="ltrim-with-a-dotless-i",
+        ),
+        pytest.param(
+            "select \N{LATIN SMALL LETTER LONG S}tring_agg(tag, ',', interval '1.5 hour'), "
+            "interval $$1.5$$ hour from marts.mart_threat_tags",
+            "string_agg",
+            id="string_agg-with-a-long-s",
+        ),
+        pytest.param(
+            "select \N{LATIN SMALL LIGATURE ST}ring_agg(tag, ',', interval '1.5 hour'), "
+            "interval $$1.5$$ hour from marts.mart_threat_tags",
+            "string_agg",
+            id="string_agg-with-an-st-ligature",
+        ),
+        # A function that takes no argument has none to order.
+        pytest.param(
+            "select now(order by interval '1.5 hour'), interval $$1.5$$ hour",
+            "now",
+            id="now-with-an-order-by",
+        ),
+        pytest.param(
+            "select now( order by tag, interval '1.5 hour'), interval $$1.5$$ hour "
+            "from marts.mart_top_pulses",
+            "now",
+            id="now-with-an-order-by-of-two",
+        ),
+        # Only the quoted name is a function Postgres calls with two arguments, and
+        # sqlglot would write a column there as the unit.
+        pytest.param("select extract('year', now())", "extract", id="extract-with-a-comma"),
+        pytest.param(
+            'select "extract"(tag, created) from marts.mart_top_pulses',
+            "extract",
+            id="quoted-extract-of-a-column-unit",
+        ),
+        pytest.param("select \"position\"('abc', 'b')", "position", id="quoted-position"),
+        # An ORDER BY inside a nested query belongs to that query, not to the call.
+        pytest.param(
+            "select ltrim((select tag from marts.mart_threat_tags order by tag limit 1), 'b', "
+            "interval '1.5 hour'), interval $$1.5$$ hour",
+            "ltrim",
+            id="ltrim-of-a-query-with-an-order-by",
+        ),
+        # A subscript's "]" closes, so the commas after it split the arguments.
+        pytest.param(
+            "select round((array[1.5, 2.5])[1], 2, 3)", "round", id="round-after-a-subscript"
+        ),
+    ],
+)
+def test_call_with_too_many_arguments_is_refused(sql: str, name: str) -> None:
+    assert _reason(sql) == f"too many arguments to {name}"
+
+
+# Each function in the guard's table, called with the most arguments it takes.
+_FULL_CALLS = {
+    "abs": "abs(-1)",
+    "age": "age(now(), created)",
+    "array_agg": "array_agg(tag order by tag, created)",
+    "arrayagg": "arrayagg(tag)",
+    "avg": "avg(pulse_count)",
+    "bool_and": "bool_and(in_kev)",
+    "bool_or": "bool_or(in_kev)",
+    "booland_agg": "booland_agg(in_kev)",
+    "boolor_agg": "boolor_agg(in_kev)",
+    "btrim": "btrim(tag, 'a')",
+    "ceil": "ceil(1.5)",
+    "ceiling": "ceiling(1.5)",
+    "char_length": "char_length(tag)",
+    "character_length": "character_length(tag)",
+    "charindex": "charindex('a', tag)",
+    "count": "count(distinct tag) filter (where tag in ('a', 'b'))",
+    "current_date": "current_date",
+    "current_timestamp": "current_timestamp(0)",
+    "date_from_parts": "date_from_parts(2024, 1, 31)",
+    "date_part": "date_part('day', created)",
+    "date_to_date_str": "date_to_date_str(created)",
+    "date_trunc": "date_trunc('day', created, 'UTC')",
+    "datefromparts": "datefromparts(2024, 1, 31)",
+    "every": "every(in_kev)",
+    "exploding_generate_series": "exploding_generate_series(1, 5, 1, 'UTC')",
+    "extract": "extract(epoch from created)",
+    "first_value": "first_value(tag) over (partition by tag, created order by tag, created)",
+    "floor": "floor(1.5)",
+    "generate_series": "generate_series(created, now(), interval '1 day', 'UTC')",
+    "group_concat": "group_concat(tag, ',')",
+    "instr": "instr(tag, 'a')",
+    "json_extract": "json_extract(top_types, '$.a')",
+    "json_extract_scalar": "json_extract_scalar(top_types, '$.a')",
+    "jsonb_agg": "jsonb_agg(tag)",
+    "jsonb_array_elements": "jsonb_array_elements(top_types)",
+    "jsonb_array_elements_text": "jsonb_array_elements_text(top_types)",
+    "jsonb_array_length": "jsonb_array_length(top_types)",
+    "jsonb_each": "jsonb_each(top_types)",
+    "jsonb_each_text": "jsonb_each_text(top_types)",
+    "jsonb_object_keys": "jsonb_object_keys(top_types)",
+    "jsonb_typeof": "jsonb_typeof(top_types)",
+    "lag": "lag(tag, 1, 'x') over (order by tag)",
+    "last_value": "last_value(tag) over (order by tag, created)",
+    "lcase": "lcase(tag)",
+    "lead": "lead(tag, 1, 'x') over (order by tag)",
+    "left": "left(tag, 2)",
+    "len": "len(tag, 'UTF8')",
+    "length": "length(tag, 'UTF8')",
+    "locate": "locate('a', tag)",
+    "logical_and": "logical_and(in_kev)",
+    "logical_or": "logical_or(in_kev)",
+    "lower": "lower(tag)",
+    "ltrim": "ltrim(tag, 'a')",
+    "make_date": "make_date(2024, 1, 31)",
+    "max": "max(coalesce(pulse_count, 1, 2))",
+    "min": "min((select 1 order by 1, 1))",
+    "mod": "mod(5, 3)",
+    "now": "now()",
+    "ntile": "ntile(4) over (order by tag)",
+    "nullif": "nullif(tag, 'a')",
+    "percentile_cont": "percentile_cont(array[0.5, 0.9]) within group (order by pulse_count)",
+    "percentile_disc": "percentile_disc(0.5) within group (order by pulse_count)",
+    "position": "position('a' in tag)",
+    "pow": "pow(2, 3)",
+    "power": "power(2, 3)",
+    "regexp_i_like": "regexp_i_like(tag, 'a')",
+    "regexp_like": "regexp_like(tag, 'a', 'i')",
+    "replace": "replace(tag, 'a', 'b')",
+    "right": "right(tag, 2)",
+    "round": "round(1.234, 2)",
+    "row_number": "row_number() over (partition by tag, created)",
+    "rtrim": "rtrim(tag, 'a')",
+    "split_part": "split_part(tag, '-', 1)",
+    "sqrt": "sqrt(4)",
+    "str_position": "str_position(tag, 'a')",
+    "string_agg": "string_agg(tag, ',' order by tag, created)",
+    "strpos": "strpos(tag, 'a')",
+    "substr": "substr(tag, 1, 2)",
+    "substring": "substring(tag, 1, 2)",
+    "sum": "sum(pulse_count)",
+    "time_to_time_str": "time_to_time_str(created)",
+    "timestamp_trunc": "timestamp_trunc(created, day, 'UTC')",
+    "to_char": "to_char(created, 'YYYY')",
+    "trim": "trim(tag, 'a')",
+    "trunc": "trunc(1.234, 2)",
+    "truncate": "truncate(1.234, 2)",
+    "ts_or_ds_to_date_str": "ts_or_ds_to_date_str(created)",
+    "ucase": "ucase(tag)",
+    "upper": "upper(tag)",
+}
+
+
+def test_every_function_with_a_maximum_has_a_full_call() -> None:
+    assert _FULL_CALLS.keys() == guard._MAX_ARGUMENTS.keys()
+
+
+@pytest.mark.parametrize("call", _FULL_CALLS.values(), ids=_FULL_CALLS.keys())
+def test_call_with_the_most_arguments_is_accepted(call: str) -> None:
+    _accepted(f"select {call} from marts.mart_top_pulses")
+
+
+@pytest.mark.parametrize(("name", "call"), _FULL_CALLS.items(), ids=_FULL_CALLS.keys())
+def test_call_with_one_argument_more_is_refused(name: str, call: str) -> None:
+    # Counted from the full call, not from the table, so a wrong maximum fails here.
+    # sqlglot itself refuses some of these calls, so the count is checked alone too.
+    tokens = Dialect.get_or_raise("postgres").tokenize(call)
+    full = guard._arguments(tokens, 1) if len(tokens) > 1 else []
+    sql = f"select {name}({', '.join(['1'] * (len(full) + 1))})"
+    with pytest.raises(guard._Refused, match=f"^too many arguments to {name}$"):
+        guard._check_written(sql, exp.select())
+    _reason(sql)
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        # Commas in an array, a subquery or a keyword form don't split arguments, and
+        # these functions take any number of them.
+        (
+            "select coalesce(tag, 'a', 'b', 'c') from marts.mart_threat_tags",
+            f"SELECT COALESCE(tag, 'a', 'b', 'c') FROM marts.mart_threat_tags {_CAPPED}",
+        ),
+        ("select greatest(1, 2, 3, 4)", f"SELECT GREATEST(1, 2, 3, 4) {_CAPPED}"),
+        (
+            "select substring(tag from 1 for 2) from marts.mart_threat_tags",
+            f"SELECT SUBSTRING(tag FROM 1 FOR 2) FROM marts.mart_threat_tags {_CAPPED}",
+        ),
+        (
+            "select substring('a', case when 1 is distinct from 2 then 1 end)",
+            "SELECT SUBSTRING('a' FROM CASE WHEN 1 IS DISTINCT FROM 2 THEN 1 END) " + _CAPPED,
+        ),
+        (
+            "select trim(leading 'b' from 'a')",
+            f"SELECT TRIM(LEADING 'b' FROM 'a') {_CAPPED}",
+        ),
+        # A CTE or a table alias with a column list isn't a call.
+        (
+            "with round(a, b, c) as (select 1, 2, 3) select a from round",
+            f"WITH round(a, b, c) AS (SELECT 1, 2, 3) SELECT a FROM round {_CAPPED}",
+        ),
+        (
+            "select * from (values (1, 2, 3)) length(a, b, c)",
+            f"SELECT * FROM (VALUES (1, 2, 3)) AS length(a, b, c) {_CAPPED}",
+        ),
+        ("select 1::numeric(10, 2)", f"SELECT CAST(1 AS DECIMAL(10, 2)) {_CAPPED}"),
+        (
+            "select row_number() over (order by tag) from marts.mart_threat_tags",
+            f"SELECT ROW_NUMBER() OVER (ORDER BY tag) FROM marts.mart_threat_tags {_CAPPED}",
+        ),
+        # The function Postgres has under the quoted name.
+        (
+            "select \"extract\"('year', now())",
+            f"SELECT EXTRACT('year' FROM CURRENT_TIMESTAMP) {_CAPPED}",
+        ),
+    ],
+)
+def test_commas_that_are_not_surplus_arguments_are_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+def test_call_the_rendering_writes_with_too_many_arguments_is_refused() -> None:
+    # sqlglot reads the comma as LIMIT's own and writes STRING_AGG(1, ',' LIMIT 98765, 1).
+    assert _reason("select string_agg(1 limit 98765, 1) from marts.mart_top_pulses") == (
+        "rendering is not stable: too many arguments to string_agg"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(
+            "select regexp_like('a','a',interval '1.5 hour'), interval $$1.5$$ hour", id="interval"
+        ),
+        pytest.param("select regexp_like('ab', 'a b', 'x')", id="another-flag"),
+        pytest.param("select regexp_like(tag, 'a', tag) from marts.mart_threat_tags", id="column"),
+        pytest.param(
+            "select regexp_like(tag, tag, tag order by interval '1.5 hour'), "
+            "interval $$1.5$$ hour from marts.mart_top_pulses",
+            id="column-and-an-order-by",
+        ),
+        # sqlglot keeps neither of these, though each is an i to Postgres.
+        pytest.param("select regexp_like('a', 'A', $$i$$)", id="dollar-quoted-flag"),
+        pytest.param("select regexp_like('a', 'A', ('i'))", id="parenthesized-flag"),
+    ],
+)
+def test_regexp_like_flag_that_the_rendering_drops_is_refused(sql: str) -> None:
+    assert _reason(sql) == "regexp_like flag must be i or c"
+
+
+@pytest.mark.parametrize(
+    ("flag", "operator"),
+    [("", "~"), (", 'i'", "~*"), (", 'c'", "~"), (", 'ic'", "~"), (", 'ci'", "~*")],
+    ids=["none", "i", "c", "ic", "ci"],
+)
+def test_regexp_like_case_flag_is_accepted(flag: str, operator: str) -> None:
+    # The last of the two letters wins, in Postgres as in the rendering.
+    assert _accepted(f"select regexp_like(tag, '^a'{flag}) from marts.mart_threat_tags").sql == (
+        f"SELECT tag {operator} '^a' FROM marts.mart_threat_tags {_CAPPED}"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Postgres reads the renderings tag ~ 'a' || 'b' as (tag ~ 'a') || 'b', and
+        # 'x' || tag ~ 'a' as ('x' || tag) ~ 'a'.
+        pytest.param(
+            "select regexp_like(tag, 'a' || 'b') from marts.mart_threat_tags", id="pattern"
+        ),
+        pytest.param(
+            "select regexp_like(tag, 'a' || 'b', 'i') from marts.mart_threat_tags",
+            id="pattern-with-a-flag",
+        ),
+        pytest.param(
+            "select regexp_like(tag, tag || 'b') from marts.mart_threat_tags",
+            id="pattern-with-a-column",
+        ),
+        pytest.param(
+            "select regexp_like(tag, top_types ->> 'k') "
+            "from marts.mart_threat_tags, marts.brief_input",
+            id="pattern-with-a-json-operator",
+        ),
+        pytest.param(
+            "select 'x' || regexp_like(tag, 'a') from marts.mart_threat_tags",
+            id="right-of-a-concatenation",
+        ),
+        pytest.param(
+            "select 'x' || \"regexp_like\"(tag, 'a') from marts.mart_threat_tags",
+            id="quoted-name",
+        ),
+        # regexp_i_like renders as ~*, which groups as ~ does.
+        pytest.param(
+            "select 'x' || regexp_i_like(tag, 'a') from marts.mart_threat_tags",
+            id="case-blind-call-right-of-a-concatenation",
+        ),
+        # Postgres rejects each of these texts, a boolean where it takes a number or
+        # text, while each rendering groups another way: 1 + tag ~ 'a' is
+        # (1 + tag) ~ 'a', and tag = 'x' ~ 'a' is tag = ('x' ~ 'a').
+        pytest.param(
+            "select 1 + regexp_like(tag, 'a') from marts.mart_threat_tags",
+            id="right-of-a-tighter-operator",
+        ),
+        pytest.param(
+            "select regexp_like(tag, 'a') * 2 from marts.mart_threat_tags",
+            id="left-of-a-tighter-operator",
+        ),
+        pytest.param(
+            "select regexp_like(tag, 'a')[1] from marts.mart_threat_tags", id="subscripted"
+        ),
+        pytest.param(
+            "select regexp_like(tag = 'x', 'a') from marts.mart_threat_tags",
+            id="subject-with-a-looser-operator",
+        ),
+        pytest.param(
+            "select regexp_like(tag, 'a' = 'b') from marts.mart_threat_tags",
+            id="pattern-with-a-looser-operator",
+        ),
+        # A cast after the call keeps the call's grouping, not its pattern's:
+        # CAST(tag ~ 'a' || 'b' AS TEXT).
+        pytest.param(
+            "select regexp_like(tag, 'a' || 'b')::text from marts.mart_threat_tags",
+            id="pattern-before-a-cast",
+        ),
+        # Each other operator the check reads, once, in a place sqlglot parses it:
+        # tighter ones after the call, same-level ones in the pattern or before the
+        # call, and looser ones in the first argument. Postgres rejects each text (a
+        # boolean where it takes a number, text or a JSON key), so these pin the
+        # check's operator sets, not a rendering that would run. (&, |, #, #>, #>>,
+        # @>, <@ and && never get here: their nodes aren't on the allow-list.)
+        *(
+            pytest.param(
+                f"select {call} from marts.mart_threat_tags, marts.brief_input",
+                id=f"operator-{name}",
+            )
+            for name, call in (
+                ("minus-after", "regexp_like(tag, 'a') - 2"),
+                ("divide-after", "regexp_like(tag, 'a') / 2"),
+                ("modulo-after", "regexp_like(tag, 'a') % 2"),
+                ("power-after", "regexp_like(tag, 'a') ^ 2"),
+                ("match-in-the-pattern", "regexp_like(tag, 'a' ~ 'b')"),
+                ("case-blind-match-in-the-pattern", "regexp_like(tag, 'a' ~* 'b')"),
+                ("json-arrow-before", "top_types -> regexp_like(tag, 'a')"),
+                ("json-text-arrow-before", "top_types ->> regexp_like(tag, 'a')"),
+                ("not-equal-in-the-subject", "regexp_like(tag <> 'x', 'a')"),
+                ("less-in-the-subject", "regexp_like(tag < 'x', 'a')"),
+                ("greater-in-the-subject", "regexp_like(tag > 'x', 'a')"),
+                ("at-most-in-the-subject", "regexp_like(tag <= 'x', 'a')"),
+                ("at-least-in-the-subject", "regexp_like(tag >= 'x', 'a')"),
+                ("like-in-the-subject", "regexp_like(tag like 'x', 'a')"),
+                ("ilike-in-the-subject", "regexp_like(tag ilike 'x', 'a')"),
+                ("in-in-the-subject", "regexp_like(tag in ('x'), 'a')"),
+                # sqlglot reads BETWEEN without AND before a parenthesis.
+                ("between-in-the-subject", "regexp_like(pulse_count between 1 (5), 'a')"),
+                ("is-in-the-subject", "regexp_like(tag is null, 'a')"),
+                ("isnull-in-the-subject", "regexp_like(tag isnull, 'a')"),
+                ("notnull-in-the-subject", "regexp_like(tag notnull, 'a')"),
+                ("not-in-the-subject", "regexp_like(not tag, 'a')"),
+                ("and-in-the-subject", "regexp_like(tag and true, 'a')"),
+                ("or-in-the-subject", "regexp_like(tag or true, 'a')"),
+            )
+        ),
+    ],
+)
+def test_regexp_like_the_rendering_regroups_is_refused(sql: str) -> None:
+    assert _reason(sql) == "rendering regroups regexp_like: add parentheses"
+
+
+@pytest.mark.parametrize(
+    ("call", "rendering"),
+    [
+        # || and ~ share a level, read left to right; = and NOT bind looser.
+        ("regexp_like(tag || 'x', 'a')", "tag || 'x' ~ 'a'"),
+        ("regexp_like(tag, 'a') || 'x'", "tag ~ 'a' || 'x'"),
+        ("regexp_like(tag, ('a' || 'b'))", "tag ~ ('a' || 'b')"),
+        ("not regexp_like(tag, 'a')", "NOT tag ~ 'a'"),
+        ("regexp_like(tag, 'a') = true", "tag ~ 'a' = TRUE"),
+        ("regexp_like(tag, 'a')::text", "CAST(tag ~ 'a' AS TEXT)"),
+        ("regexp_like(tag, lower('A'))", "tag ~ LOWER('A')"),
+        ("'x' || (tag ~ 'a')", "'x' || (tag ~ 'a')"),
+        # Operators inside a CASE, a call or a bracket stay there.
+        (
+            "regexp_like(tag, case when pulse_count = 1 then 'a' end)",
+            "tag ~ CASE WHEN pulse_count = 1 THEN 'a' END",
+        ),
+        ("regexp_like(tag, coalesce(tag, 'a' || 'b'))", "tag ~ COALESCE(tag, 'a' || 'b')"),
+        # + binds tighter than ~, in Postgres as in the rendering.
+        ("regexp_like(tag, tag + 1)", "tag ~ tag + 1"),
+        # A :: cast right after the call binds before any operator next to it, and
+        # sqlglot writes it CAST(tag ~ 'a' AS T).
+        ("sum(1 + regexp_like(tag, 'a')::int)", "SUM(1 + CAST(tag ~ 'a' AS INT))"),
+        (
+            "regexp_like(tag, 'a')::int + regexp_like(tag, 'b')::int",
+            "CAST(tag ~ 'a' AS INT) + CAST(tag ~ 'b' AS INT)",
+        ),
+        ("'x' || regexp_like(tag, 'a')::text", "'x' || CAST(tag ~ 'a' AS TEXT)"),
+        ("100 - regexp_like(tag, 'a')::int", "100 - CAST(tag ~ 'a' AS INT)"),
+        ("2 * regexp_like(tag, 'a')::int", "2 * CAST(tag ~ 'a' AS INT)"),
+        ("-regexp_like(tag, 'a')::int", "-CAST(tag ~ 'a' AS INT)"),
+    ],
+    ids=[
+        "concatenated-subject",
+        "left-of-a-concatenation",
+        "parenthesized-pattern",
+        "not",
+        "comparison",
+        "cast",
+        "function-pattern",
+        "parenthesized-operator-right-of-a-concatenation",
+        "case-pattern",
+        "call-pattern",
+        "pattern-with-a-tighter-operator",
+        "cast-right-of-a-tighter-operator-in-a-call",
+        "cast-on-both-sides-of-a-tighter-operator",
+        "cast-right-of-a-concatenation",
+        "cast-right-of-a-minus",
+        "cast-right-of-a-times",
+        "cast-after-a-unary-minus",
+    ],
+)
+def test_regexp_like_the_rendering_groups_alike_is_accepted(call: str, rendering: str) -> None:
+    assert _accepted(f"select {call} from marts.mart_threat_tags").sql == (
+        f"SELECT {rendering} FROM marts.mart_threat_tags {_CAPPED}"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param("select * from (from raw.pulses values (1)) t(a)", id="table"),
+        pytest.param("from raw.pulses values (1)", id="whole-query"),
+        pytest.param("select * from (from pg_shadow values (1)) t(a)", id="catalog-table"),
+        pytest.param(
+            "select * from (from (select interval '1.5 hour') x values (1)) t(a), "
+            "(select interval $$1.5$$ hour) s",
+            id="interval",
+        ),
+        pytest.param("select 1 union all from raw.pulses values (1)", id="after-union-all"),
+        pytest.param("with x as (from raw.pulses values (1)) select * from x", id="in-a-cte"),
+        pytest.param("from values (1) values (2)", id="values-twice"),
+        # sqlglot reads the query there with no parentheses of its own too.
+        pytest.param("select * from from raw.pulses values (1)", id="after-from"),
+        pytest.param(
+            "select * from marts.mart_threat_tags t join from raw.pulses values (1) on true",
+            id="after-join",
+        ),
+        pytest.param("select greatest(1, from raw.pulses values (1))", id="as-an-argument"),
+        pytest.param(
+            "select interval $$1.5$$ hour, * "
+            "from from (select interval '1.5 hour') x (select tag from marts.mart_threat_tags) t",
+            id="interval-after-from",
+        ),
+        # The same before a parenthesized query and before TABLE.
+        pytest.param(
+            "select * from (from raw.pulses t (select 1)) x", id="before-a-parenthesized-query"
+        ),
+        pytest.param("from raw.pulses t table marts.mart_threat_tags", id="before-table"),
+        pytest.param(
+            "with x as (select 1) from raw.pulses t table marts.mart_threat_tags",
+            id="before-table-after-with",
+        ),
+        pytest.param("select 1 except from raw.pulses values (1)", id="after-except"),
+        pytest.param("select 1 intersect from raw.pulses values (1)", id="after-intersect"),
+        pytest.param("select * from lateral from raw.pulses values (1)", id="after-lateral"),
+        # A SELECT, or a set operator's word after a dot, inside the leading FROM
+        # doesn't end it.
+        pytest.param(
+            "select * from (from raw.pulses, select 1 as a values (1)) t(a)",
+            id="select-inside-the-from",
+        ),
+        pytest.param(
+            "select * from (from pg_shadow, select 1 as a values (1)) t(a)",
+            id="select-inside-the-from-of-a-catalog-table",
+        ),
+        pytest.param(
+            "select * from (from raw.pulses r join raw.pulses s on r.union values (1)) t(a)",
+            id="name-after-a-dot-inside-the-from",
+        ),
+        pytest.param(
+            "select * from (from (select interval '1.5 hour') x, select 1 as a values (1)) t(a), "
+            "(select interval $$1.5$$ hour) s",
+            id="interval-beside-a-select-inside-the-from",
+        ),
+        # OUTER APPLY and CROSS APPLY are joins to sqlglot.
+        pytest.param(
+            "select * from marts.mart_threat_tags t outer apply from raw.pulses r (select 1) u",
+            id="after-outer-apply",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t outer apply with x as (select 1) "
+            "from raw.pulses r table marts.mart_threat_tags",
+            id="after-outer-apply-and-with",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t cross apply from raw.pulses values (1)",
+            id="after-cross-apply",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t, from raw.pulses values (1)",
+            id="after-a-comma-between-tables",
+        ),
+        # STRAIGHT_JOIN is a join to sqlglot with no JOIN after it.
+        pytest.param(
+            "select * from marts.mart_threat_tags t straight_join from raw.pulses values (1)",
+            id="after-straight-join",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t left straight_join from raw.pulses values (1)",
+            id="after-left-straight-join",
+        ),
+        # sqlglot drops an ALL before a function's argument, so the FROM after it starts
+        # a query, or comes right after a comma.
+        pytest.param("select exists(all from pg_shadow values (1)) as x", id="after-all-in-exists"),
+        pytest.param("select count(all from pg_shadow values (1))", id="after-all-in-count"),
+        pytest.param(
+            "select coalesce(all from information_schema.tables values (1))",
+            id="after-all-in-coalesce",
+        ),
+        pytest.param(
+            "select exists(all from marts.mart_threat_tags values (1)) as x",
+            id="after-all-in-exists-with-a-mart",
+        ),
+        pytest.param("select max(all from pg_catalog.pg_authid values (1))", id="after-all-in-max"),
+        pytest.param(
+            "select exists(all from raw.pulses r join pg_shadow p on true values (1)) as x",
+            id="after-all-with-a-join",
+        ),
+        pytest.param(
+            "select coalesce(1, all from pg_shadow values (1))", id="after-a-comma-and-all"
+        ),
+        # A ")" right after an AS with no name closes its parenthesis.
+        pytest.param(
+            "with x as (select 1 as) from marts.mart_threat_tags select tag",
+            id="after-a-cte-that-ends-in-a-dangling-as",
+        ),
+        pytest.param(
+            "select * from (with x as (select 1 as) from marts.mart_threat_tags select tag) s",
+            id="after-a-cte-that-ends-in-a-dangling-as-in-a-subquery",
+        ),
+        pytest.param(
+            "with x as (select 1 as), y as (select 2 as) from marts.mart_threat_tags select tag",
+            id="after-two-ctes-that-end-in-a-dangling-as",
+        ),
+        pytest.param(
+            "with x as (select tag from marts.mart_threat_tags as) "
+            "from marts.mart_top_pulses select name",
+            id="after-a-cte-whose-table-ends-in-a-dangling-as",
+        ),
+        # sqlglot reads a comma after any clause as a join, and Postgres takes no FROM
+        # right after a comma, not even a select list's own.
+        pytest.param(
+            "select 1 as a where true, from raw.pulses r (select 1) u",
+            id="after-a-comma-after-where",
+        ),
+        pytest.param(
+            "select * from (select 1 as a where true, "
+            "from raw.pulses r join pg_shadow p on true (select 1) u) s",
+            id="after-a-comma-after-where-with-a-catalog-table",
+        ),
+        pytest.param(
+            "with x as (select 1 as a having true, from raw.pulses r (select 1) u) select * from x",
+            id="after-a-comma-after-having",
+        ),
+        pytest.param(
+            "select * from (select 1 as a fetch first 1 rows only, "
+            "from raw.pulses r (select 1) u) s",
+            id="after-a-comma-after-fetch",
+        ),
+        pytest.param(
+            "select 1 as a offset 0, from raw.pulses r (select 1) u",
+            id="after-a-comma-after-offset",
+        ),
+        pytest.param(
+            "select * from marts.mart_threat_tags t, "
+            "select 1 as a where true, from raw.pulses values (1)",
+            id="after-a-comma-after-a-select-where-a-table-goes",
+        ),
+        pytest.param(
+            "select tag, from marts.mart_threat_tags", id="comma-before-the-select-list-from"
+        ),
+        # sqlglot drops an AS with no name after it; the comma is still a comma.
+        pytest.param(
+            "select * from marts.mart_threat_tags as, from raw.pulses values (1)",
+            id="after-a-comma-after-a-dangling-as",
+        ),
+        # sqlglot moves this FROM after the SELECT; Postgres has no such query.
+        pytest.param("from marts.mart_threat_tags select tag", id="before-a-select"),
+        pytest.param(
+            "select * from (from marts.mart_threat_tags select tag) t",
+            id="before-a-select-in-a-subquery",
+        ),
+    ],
+)
+def test_from_clause_that_the_rendering_drops_is_refused(sql: str) -> None:
+    assert _reason(sql) == "rendering drops a FROM clause"
+
+
+# sqlglot 30.40.0 drops a FROM after DISTINCT in ARG_MAX and its other names, too:
+# arg_max(distinct from pg_shadow values (1)) parses as ARG_MAX(DISTINCT VALUES (1)).
+# Rule 3 doesn't read it there; the allow-list refuses the function.
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param("select arg_max(distinct from pg_shadow values (1))", id="arg_max"),
+        pytest.param("select max_by(distinct from pg_shadow values (1))", id="max_by"),
+    ],
+)
+def test_from_after_distinct_in_arg_max_is_refused_by_the_allow_list(sql: str) -> None:
+    assert _reason(sql) == "function not allowed: ArgMax"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        ("values (1)", f"VALUES (1) {_CAPPED}"),
+        ("select * from (values (1)) t(a)", f"SELECT * FROM (VALUES (1)) AS t(a) {_CAPPED}"),
+        (
+            "select * from (values (1, 'a'), (2, 'b')) as t(a, b)",
+            f"SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(a, b) {_CAPPED}",
+        ),
+        # These FROMs start no query.
+        (
+            "select trim(from 'a' || (select 'b'))",
+            f"SELECT TRIM('a' || (SELECT 'b')) {_CAPPED}",
+        ),
+        (
+            "select extract(epoch from now() - (select now()))",
+            f"SELECT EXTRACT(EPOCH FROM CURRENT_TIMESTAMP - (SELECT CURRENT_TIMESTAMP)) {_CAPPED}",
+        ),
+        (
+            "select 1 as union from marts.mart_threat_tags where tag in (select 'a')",
+            f"SELECT 1 AS union FROM marts.mart_threat_tags WHERE tag IN (SELECT 'a') {_CAPPED}",
+        ),
+        # A reserved word after AS or a dot is a name, and IS DISTINCT FROM's FROM is
+        # an operator, so each query here starts with its SELECT.
+        pytest.param(
+            "select 1 as from from marts.mart_threat_tags where tag in (select 'abc')",
+            f"SELECT 1 AS from FROM marts.mart_threat_tags WHERE tag IN (SELECT 'abc') {_CAPPED}",
+            id="from-as-a-label",
+        ),
+        pytest.param(
+            "select tag as from from marts.mart_threat_tags where pulse_count is distinct from 1",
+            "SELECT tag AS from FROM marts.mart_threat_tags "
+            f"WHERE pulse_count IS DISTINCT FROM 1 {_CAPPED}",
+            id="from-as-a-label-and-is-distinct-from",
+        ),
+        *(
+            pytest.param(
+                f"select t.{word} from (select 1 as {word}) t where 1 in (select 1)",
+                f"SELECT t.{word} FROM (SELECT 1 AS {word}) AS t WHERE 1 IN (SELECT 1) {_CAPPED}",
+                id=f"{word}-after-a-dot",
+            )
+            for word in ("union", "except", "intersect", "from")
+        ),
+        pytest.param(
+            "select 1 union (select 2) limit case when 1 is distinct from 2 then (select 1) "
+            "else 1 end",
+            f"SELECT 1 UNION (SELECT 2) {_CAPPED}",
+            id="is-distinct-from-after-a-set-operator",
+        ),
+        pytest.param(
+            "select 1 union (select 2) limit case when 1 is not distinct from 2 then (select 1) "
+            "else 1 end",
+            f"SELECT 1 UNION (SELECT 2) {_CAPPED}",
+            id="is-not-distinct-from-after-a-set-operator",
+        ),
+        # sqlglot reads EXCEPT after a star as a list of columns (Postgres rejects that
+        # rendering), not a query.
+        pytest.param(
+            "select * except (tag) from marts.mart_threat_tags",
+            f"SELECT * EXCEPT (tag) FROM marts.mart_threat_tags {_CAPPED}",
+            id="except-after-a-star",
+        ),
+        pytest.param(
+            "select t.* except (tag) from marts.mart_threat_tags t",
+            f"SELECT t.* EXCEPT (tag) FROM marts.mart_threat_tags AS t {_CAPPED}",
+            id="except-after-a-qualified-star",
+        ),
+        # Postgres has no APPLY keyword, and sqlglot reads one only after OUTER or CROSS.
+        pytest.param(
+            "select apply from (select 1 as apply) t",
+            f"SELECT apply FROM (SELECT 1 AS apply) AS t {_CAPPED}",
+            id="apply-as-a-column",
+        ),
+        # Nor STRAIGHT_JOIN, and sqlglot reads it as a name where its tree has no such join.
+        pytest.param(
+            "select tag straight_join from marts.mart_threat_tags",
+            f"SELECT tag AS straight_join FROM marts.mart_threat_tags {_CAPPED}",
+            id="straight-join-as-a-label",
+        ),
+        pytest.param(
+            "select count(*) straight_join from marts.mart_threat_tags",
+            f"SELECT COUNT(*) AS straight_join FROM marts.mart_threat_tags {_CAPPED}",
+            id="straight-join-as-a-call-label",
+        ),
+        pytest.param(
+            "select tag, pulse_count straight_join from marts.mart_threat_tags",
+            f"SELECT tag, pulse_count AS straight_join FROM marts.mart_threat_tags {_CAPPED}",
+            id="straight-join-as-the-second-label",
+        ),
+        pytest.param(
+            "select straight_join from (select 1 as straight_join) t",
+            f"SELECT straight_join FROM (SELECT 1 AS straight_join) AS t {_CAPPED}",
+            id="straight-join-as-a-column",
+        ),
+        pytest.param(
+            "select straight_join from (select 1 as straight_join) t where 1 in (select 1)",
+            "SELECT straight_join FROM (SELECT 1 AS straight_join) AS t "
+            f"WHERE 1 IN (SELECT 1) {_CAPPED}",
+            id="straight-join-as-a-column-before-in",
+        ),
+        pytest.param(
+            "with c as (select 1 as straight_join) select straight_join from c",
+            f"WITH c AS (SELECT 1 AS straight_join) SELECT straight_join FROM c {_CAPPED}",
+            id="straight-join-as-a-cte-column",
+        ),
+        pytest.param(
+            "select trim(straight_join from tag) "
+            "from (select 'a' as straight_join, 'abca' as tag) t",
+            "SELECT TRIM(straight_join FROM tag) "
+            f"FROM (SELECT 'a' AS straight_join, 'abca' AS tag) AS t {_CAPPED}",
+            id="straight-join-in-trim",
+        ),
+        pytest.param(
+            "select t.a, straight_join from (select 1 as a, 2 as straight_join) t",
+            f"SELECT t.a, straight_join FROM (SELECT 1 AS a, 2 AS straight_join) AS t {_CAPPED}",
+            id="straight-join-after-a-comma",
+        ),
+        pytest.param(
+            "select * from (select tag straight_join from marts.mart_threat_tags) s",
+            "SELECT * FROM (SELECT tag AS straight_join FROM marts.mart_threat_tags) AS s "
+            f"{_CAPPED}",
+            id="straight-join-as-a-label-in-a-subquery",
+        ),
+        pytest.param(
+            "with c as (select tag straight_join from marts.mart_threat_tags) select * from c",
+            "WITH c AS (SELECT tag AS straight_join FROM marts.mart_threat_tags) "
+            f"SELECT * FROM c {_CAPPED}",
+            id="straight-join-as-a-label-in-a-cte",
+        ),
+        pytest.param(
+            "select tag from marts.mart_threat_tags "
+            "where tag in (select tag straight_join from marts.mart_threat_tags)",
+            "SELECT tag FROM marts.mart_threat_tags "
+            f"WHERE tag IN (SELECT tag AS straight_join FROM marts.mart_threat_tags) {_CAPPED}",
+            id="straight-join-as-a-label-in-in",
+        ),
+        # An ALL or DISTINCT a value follows starts no query.
+        pytest.param(
+            "select count(all tag) from marts.mart_threat_tags",
+            f"SELECT COUNT(tag) FROM marts.mart_threat_tags {_CAPPED}",
+            id="all-before-an-argument",
+        ),
+        pytest.param(
+            "select count(distinct tag) from marts.mart_threat_tags",
+            f"SELECT COUNT(DISTINCT tag) FROM marts.mart_threat_tags {_CAPPED}",
+            id="distinct-before-an-argument",
+        ),
+        pytest.param(
+            "select string_agg(distinct tag, ',') from marts.mart_threat_tags",
+            f"SELECT STRING_AGG(DISTINCT tag, ',') FROM marts.mart_threat_tags {_CAPPED}",
+            id="distinct-before-two-arguments",
+        ),
+        pytest.param(
+            "with x as (select 1 as a) select a from x",
+            f"WITH x AS (SELECT 1 AS a) SELECT a FROM x {_CAPPED}",
+            id="cte-with-a-label",
+        ),
+    ],
+)
+def test_from_clause_that_the_rendering_keeps_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Postgres has no pipe operator; sqlglot folds the query before it into a CTE
+        # and drops what the pipe's SELECT reads.
+        pytest.param(
+            "select tag from marts.mart_threat_tags |> select 1 from raw.pulses", id="select"
+        ),
+        pytest.param("select tag from marts.mart_threat_tags |> where tag = 'a'", id="where"),
+    ],
+)
+def test_pipe_operator_is_refused(sql: str) -> None:
+    assert _reason(sql) == "the pipe operator |> is not allowed"
+
+
+_FRESHNESS = (
+    "select b.bucket as freshness_bucket, coalesce(f.indicator_count, 0) as indicator_count "
+    "from (values {rows}) as b(bucket) left join marts.mart_indicator_freshness f "
+    "on f.freshness_bucket = b.bucket and f.type = 'IPv4'"
+)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Postgres takes no clause word right after a comma; sqlglot drops the comma
+        # and attaches the clause to what came before (VALUES ... WHERE ('c')).
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d'), where ('active_gt_30d')"
+            ),
+            id="where-in-a-values-list",
+        ),
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d'), fetch ('active_gt_30d')"
+            ),
+            id="fetch-in-a-values-list",
+        ),
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d'), having ('active_gt_30d')"
+            ),
+            id="having-in-a-values-list",
+        ),
+        pytest.param(
+            "select b.bucket from (values ('a'), ('b'), where ('c')) as b(bucket)",
+            id="where-in-a-short-values-list",
+        ),
+        pytest.param("values (1), where (2)", id="where-in-a-values-statement"),
+        # sqlglot drops an AS with no name after it; the comma is still a comma.
+        pytest.param("select 1 as, where true", id="where-after-a-dangling-as"),
+        pytest.param("values (1) as, where (2)", id="where-after-a-dangling-as-in-values"),
+        # Each clause word sqlglot reads there.
+        *(
+            pytest.param(
+                f"select 1 as a from marts.mart_threat_tags, {clause}",
+                id=f"before-{clause.split()[0]}",
+            )
+            for clause in (
+                "where true",
+                "group by 1",
+                "having true",
+                "order by 1",
+                "fetch first 1 rows only",
+                "union select 2",
+                "except select 2",
+                "intersect select 2",
+            )
+        ),
+        # sqlglot reads LIMIT, OFFSET or WINDOW after a comma as a column; Postgres
+        # takes none of them there, and main renders each as written.
+        *(
+            pytest.param(f"select tag, {word} from marts.mart_threat_tags", id=f"before-{word}")
+            for word in ("limit", "offset", "window")
+        ),
+    ],
+)
+def test_comma_before_a_clause_word_is_refused(sql: str) -> None:
+    assert _reason(sql) == "comma before a clause word"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot supplies the count (FETCH FIRST ROWS ONLY keeps one row) or drops the
+        # comma after the word (LIMIT ('b')); Postgres rejects each text.
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d'), ('active_gt_30d') fetch "
+            ),
+            id="fetch-ending-a-values-list",
+        ),
+        pytest.param(
+            _FRESHNESS.format(
+                rows="('no_expiration'), ('expired'), ('expiring_le_30d') limit , ('active_gt_30d')"
+            ),
+            id="limit-before-a-comma-in-a-values-list",
+        ),
+        pytest.param(
+            "select b.bucket from (values ('a'), ('b') fetch ) as b(bucket)",
+            id="fetch-ending-a-short-values-list",
+        ),
+        pytest.param(
+            "select b.bucket from (values ('a') limit , ('b')) as b(bucket)",
+            id="limit-before-a-comma-in-a-short-values-list",
+        ),
+        pytest.param(
+            "select * from (values (1), (2) limit , (3)) v(a)", id="limit-before-a-third-row"
+        ),
+        pytest.param("values (1) fetch", id="fetch-ending-a-values-statement"),
+        # sqlglot reads a LIMIT or OFFSET with nothing after it as a column label.
+        pytest.param("select 1 limit", id="limit-at-the-end"),
+        pytest.param("select 1 offset", id="offset-at-the-end"),
+        pytest.param("select 1 fetch;", id="fetch-before-the-semicolon"),
+        pytest.param("select (select 1 offset) as x", id="offset-before-a-parenthesis"),
+        pytest.param("select tag from marts.mart_threat_tags limit , 5", id="limit-before-a-comma"),
+    ],
+)
+def test_limit_offset_or_fetch_without_a_count_is_refused(sql: str) -> None:
+    assert _reason(sql) == "LIMIT, OFFSET or FETCH without a count"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Postgres rejects LIMIT a, b; sqlglot runs a query's as LIMIT b OFFSET a.
+        pytest.param("select tag from marts.mart_threat_tags limit 1, 2", id="two-numbers"),
+        # sqlglot reads in as the count, which the outer cap then replaces.
+        pytest.param("select tag from marts.mart_threat_tags limit 5, in", id="in-as-the-count"),
+        pytest.param("select tag from marts.mart_threat_tags limit 1+1, 2", id="an-expression"),
+        pytest.param(
+            "select * from (select tag from marts.mart_threat_tags limit 1, 2) s",
+            id="in-a-subquery",
+        ),
+        pytest.param("values (1), (2) limit 1, 2", id="after-values"),
+        pytest.param("select exists(select 1 limit 1, 2)", id="in-a-query-in-a-call"),
+        # In a call's argument sqlglot keeps it as written; Postgres takes no LIMIT there.
+        pytest.param("select coalesce(tag limit 1, 2) from marts.mart_threat_tags", id="in-a-call"),
+        # A subscript's "]" closes, so the comma is at the LIMIT's depth.
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit (array[1, 2])[1], 2",
+            id="after-a-subscripted-count",
+        ),
+        # So does a "]" right after an AS with no name: sqlglot reads it as itself.
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit array[1 as][1], 2",
+            id="after-an-array-with-a-dangling-as",
+        ),
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit coalesce(array[1 as][1], 2), 3",
+            id="after-a-call-with-a-dangling-as",
+        ),
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit (array[1, 2])[1 as], 2",
+            id="after-a-subscript-with-a-dangling-as",
+        ),
+        pytest.param(
+            "values (1), (2) limit array[1 as][1], 2", id="after-values-with-a-dangling-as"
+        ),
+        pytest.param(
+            "select * from (select tag from marts.mart_threat_tags limit array[1 as][1], 2) s",
+            id="in-a-subquery-with-a-dangling-as",
+        ),
+        pytest.param(
+            "select exists(select 1 limit array[1 as][1], 2)",
+            id="in-a-query-in-a-call-with-a-dangling-as",
+        ),
+    ],
+)
+def test_comma_after_a_limit_count_is_refused(sql: str) -> None:
+    assert _reason(sql) == "comma after a LIMIT count"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        # A comma after the parenthesis that holds the LIMIT is the outer query's.
+        pytest.param(
+            "with a as (select 1 as x limit 1), b as (select 2 as y) select * from a, b",
+            f"WITH a AS (SELECT 1 AS x LIMIT 1), b AS (SELECT 2 AS y) SELECT * FROM a, b {_CAPPED}",
+            id="after-a-cte",
+        ),
+        pytest.param(
+            "select (select 1 limit 1), 2",
+            f"SELECT (SELECT 1 LIMIT 1), 2 {_CAPPED}",
+            id="after-a-scalar-subquery",
+        ),
+        pytest.param(
+            "select * from (select tag from marts.mart_threat_tags limit 1) a, "
+            "marts.mart_top_pulses p",
+            "SELECT * FROM (SELECT tag FROM marts.mart_threat_tags LIMIT 1) AS a, "
+            f"marts.mart_top_pulses AS p {_CAPPED}",
+            id="after-a-subquery-in-from",
+        ),
+    ],
+)
+def test_comma_after_a_closed_limit_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        # A VALUES list takes ORDER BY, LIMIT, OFFSET and FETCH FIRST, and a clause
+        # word after AS or a dot is a name.
+        pytest.param(
+            "values (1), (2) order by 1 limit 1 offset 0",
+            "VALUES (1), (2) ORDER BY 1 LIMIT 1 OFFSET 0",
+            id="values-with-order-by-limit-and-offset",
+        ),
+        pytest.param(
+            "values (1), (2) fetch first 1 rows only",
+            "VALUES (1), (2) FETCH FIRST 1 ROWS ONLY",
+            id="values-with-fetch-first",
+        ),
+        pytest.param(
+            "select b.x from (values (1), (2) order by 1 limit 1) as b(x)",
+            f"SELECT b.x FROM (VALUES (1), (2) ORDER BY 1 LIMIT 1) AS b(x) {_CAPPED}",
+            id="values-subquery-with-order-by-and-limit",
+        ),
+        pytest.param(
+            "select a, b from (values (1, 2)) v(a, b) order by a, b limit 1 offset 0",
+            "SELECT a, b FROM (VALUES (1, 2)) AS v(a, b) ORDER BY a, b LIMIT 1 OFFSET 0",
+            id="order-by-two-columns-limit-and-offset",
+        ),
+        pytest.param(
+            "select 1 as limit, 2 as offset",
+            f"SELECT 1 AS limit, 2 AS offset {_CAPPED}",
+            id="clause-words-as-labels",
+        ),
+        pytest.param(
+            "select t.order, t.fetch from (select 1 as order, 2 as fetch) t",
+            f"SELECT t.order, t.fetch FROM (SELECT 1 AS order, 2 AS fetch) AS t {_CAPPED}",
+            id="clause-words-after-a-dot",
+        ),
+    ],
+)
+def test_clause_word_where_postgres_takes_it_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot reads 10 ::interval '1.5 hour' as a size and its unit.
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "limit 1::numeric(10 ::interval '1.5 hour', 2)::int",
+            id="interval-in-the-outer-limit",
+        ),
+        pytest.param("select tag::varchar(10 char) from marts.mart_threat_tags", id="size-unit"),
+        # The precision is a modifier too; sqlglot drops one that isn't an integer.
+        pytest.param(
+            "select current_timestamp(interval '1.5 hour'), interval $$1.5$$ hour",
+            id="current_timestamp-precision",
+        ),
+        pytest.param("select current_timestamp('3')", id="current_timestamp-string-precision"),
+        pytest.param(
+            "select current_t\N{LATIN SMALL LETTER DOTLESS I}mestamp(interval '1.5 hour'), "
+            "interval $$1.5$$ hour",
+            id="current_timestamp-with-a-dotless-i",
+        ),
+        # A json type's modifier never reaches the tree.
+        pytest.param(
+            "select tag::json((interval '1.5 hour')), interval $$1.5$$ hour "
+            "from marts.mart_threat_tags",
+            id="json",
+        ),
+        pytest.param("select 1::numeric('x')", id="string-that-is-no-integer"),
+        pytest.param("select 1::numeric((1 + 2))", id="parenthesized-sum"),
+        # Postgres would read each of these as an integer too; they stay refused, as
+        # a model is very unlikely to write them.
+        pytest.param("select 1::numeric(((3)))", id="two-pairs-of-parentheses"),
+        pytest.param("select 1::numeric((('3')))", id="quoted-in-two-pairs-of-parentheses"),
+        pytest.param("select 1::varchar(((10)))", id="varchar-in-two-pairs-of-parentheses"),
+        pytest.param("select 1::numeric('+3')", id="signed-string"),
+        pytest.param("select 1::numeric(' 3')", id="string-with-a-leading-space"),
+        pytest.param("select 1::numeric('3 ')", id="string-with-a-trailing-space"),
+        pytest.param("select 1::numeric(3, '-2')", id="negative-scale-string"),
+        pytest.param("select 1::numeric('3x')", id="string-with-a-letter"),
+        pytest.param("select 1::numeric('0x1F')", id="hexadecimal-string"),
+        pytest.param("select 1::numeric('1_0')", id="string-with-an-underscore"),
+    ],
+)
+def test_type_modifier_that_is_not_integers_is_refused(sql: str) -> None:
+    assert _reason(sql) == "type modifier must be integer literals"
+
+
+@pytest.mark.parametrize("modifier", ["(3)", "'3'", "('3')", "10, (2)"])
+def test_quoted_or_parenthesized_integer_modifier_is_accepted(modifier: str) -> None:
+    # Postgres reads each as the integer.
+    assert _accepted(f"select 1::numeric({modifier})").sql == (
+        f"SELECT CAST(1 AS DECIMAL({modifier})) {_CAPPED}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "number"),
+    [
+        # Postgres 16 and later read these as numbers and 15 rejects them, while
+        # sqlglot writes 0o17 as 0 AS o17.
+        pytest.param("select 0x1F", "0x1F", id="hexadecimal"),
+        pytest.param("select 0o17", "0o17", id="octal"),
+        pytest.param("select 100 - 0o17", "0o17", id="octal-in-arithmetic"),
+        pytest.param("select 1_000", "1_000", id="underscore"),
+        pytest.param("select current_date - 0x1F days", "0x1F", id="hexadecimal-and-a-label"),
+        pytest.param(
+            "select now() - interval '1' day + 1_000 years", "1_000", id="underscore-and-a-label"
+        ),
+        # Postgres 15 and later reject a number run into a word.
+        pytest.param("select 'é', 2days", "2days", id="number-run-into-a-word"),
+        pytest.param("select .5_0", ".5_0", id="underscore-with-no-leading-digit"),
+    ],
+)
+def test_number_that_is_not_plain_decimal_is_refused(sql: str, number: str) -> None:
+    assert _reason(sql) == f"number must be plain decimal: '{number}'"
+
+
+def test_binary_number_is_refused_by_its_class() -> None:
+    assert _reason("select 0b101") == "syntax not allowed: BitString"
+
+
+@pytest.mark.parametrize(
     ("cast", "type_name"),
     [
         ("'raw.pulses'::regclass", "regclass"),
@@ -411,10 +1619,23 @@ def test_unclosed_comment_is_refused_as_a_parse_error() -> None:
     assert _reason("select 1 /* unclosed ; drop table x").startswith("parse error: ")
 
 
-def test_sql_that_sqlglot_raises_a_plain_error_on_is_refused() -> None:
-    # sqlglot raises ValueError, not a SqlglotError, on this numeric literal.
+def test_malformed_number_is_refused() -> None:
+    # sqlglot writes .100.0 back as 0.100.0, which reads again as 0.100 and 0
+    # joined by a Dot (sqlglot 30.21.0 raised a plain ValueError here instead).
     sql = "select round(.100.0 * 2, 1) from marts.mart_cve_enrichment"
-    assert _reason(sql) == "parse error: Invalid numeric literal: '0.100.0'"
+    assert _reason(sql) == "rendering is not stable: syntax not allowed: Dot"
+
+
+def test_plain_error_from_sqlglot_is_refused_as_a_parse_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sqlglot.parse raising ValueError (a test double), as 30.21.0 did on .100.0."""
+
+    def raise_value_error(*args: object, **kwargs: object) -> None:
+        raise ValueError("Invalid numeric literal: '0.100.0'")
+
+    monkeypatch.setattr(sqlglot, "parse", raise_value_error)
+    assert _reason("select 1") == "parse error: Invalid numeric literal: '0.100.0'"
 
 
 # --- rule 8: rendering, cap and fixpoint ------------------------------------------
@@ -423,31 +1644,62 @@ def test_sql_that_sqlglot_raises_a_plain_error_on_is_refused() -> None:
 @pytest.mark.parametrize(
     ("sql", "reason"),
     [
-        # date_part's unit string comes back as bare, upper-cased SQL in
-        # EXTRACT(<unit> FROM x). With no identifier in it, the rendering is a
-        # fixpoint as text, so only checking the rendering again catches what
-        # it runs.
+        # A unit sqlglot reads from a string or a word must be one plain word.
+        # sqlglot 30.40.0 writes date_part's unit string back as a string, so
+        # these would only fail in Postgres; 30.21.0 wrote it back as bare SQL
+        # (EXTRACT(EPOCH FROM CURRENT_DATE), PG_SLEEP(4), ...), and a quoted
+        # EXTRACT unit still is (below), so the unit is refused at the source.
         pytest.param(
             "select date_part('epoch from current_date), pg_sleep(4), extract(year', created) "
             "as a from marts.mart_top_pulses",
-            "rendering is not stable: function not allowed: pg_sleep",
+            "date_part or extract unit must be one plain word",
             id="date_part-unit-pg_sleep-text-fixpoint",
         ),
         pytest.param(
             "select date_part('epoch from x), (select count(*) from raw.pulses), pg_sleep(4), "
             "extract(year', created) as a from marts.mart_top_pulses",
-            "rendering is not stable: function not allowed: pg_sleep",
+            "date_part or extract unit must be one plain word",
             id="date_part-unit-pg_sleep",
         ),
         pytest.param(
             "select date_part('epoch from x), (select count(*) from raw.pulses), "
             "extract(year', created) as a from marts.mart_top_pulses",
-            "rendering is not stable: table not allowed: raw.pulses",
+            "date_part or extract unit must be one plain word",
             id="date_part-unit-raw",
+        ),
+        pytest.param(
+            "select extract('epoch from x), pg_sleep(4), extract(year' from created) "
+            "as a from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="extract-unit-pg_sleep",
+        ),
+        # sqlglot reads a quoted EXTRACT unit as a word and writes it back bare:
+        # EXTRACT(EPOCH FROM X), PG_SLEEP(4), EXTRACT(YEAR FROM created).
+        pytest.param(
+            'select extract("epoch from x), pg_sleep(4), extract(year" from created) '
+            "as a from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="extract-quoted-unit-pg_sleep",
+        ),
+        pytest.param(
+            "select date_part($$epoch from x), pg_sleep(4), extract(year$$, created) "
+            "as a from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="date_part-dollar-quoted-unit-pg_sleep",
+        ),
+        pytest.param(
+            "select date_part(' day ', created) from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="date_part-unit-with-spaces",
+        ),
+        pytest.param(
+            "select date_part('a1', created) from marts.mart_top_pulses",
+            "date_part or extract unit must be one plain word",
+            id="date_part-unit-with-a-digit",
         ),
     ],
 )
-def test_rendering_that_reads_as_another_query_is_refused(sql: str, reason: str) -> None:
+def test_date_part_or_extract_unit_that_is_not_one_word_is_refused(sql: str, reason: str) -> None:
     assert _reason(sql) == reason
 
 
@@ -546,6 +1798,30 @@ def test_hidden_text_is_accepted_and_rendered_as_data(sql: str, rendering: str) 
             f"JSONB_ARRAY_ELEMENTS(b.top_types) AS e {_CAPPED}",
             ("brief_input",),
             id="function-in-from",
+        ),
+        pytest.param(
+            "select make_date(2024, 1, 31)",
+            f"SELECT MAKE_DATE(2024, 1, 31) {_CAPPED}",
+            (),
+            id="make_date",
+        ),
+        pytest.param(
+            "select date_part('Month', created) from marts.mart_top_pulses",
+            f"SELECT DATE_PART('month', created) FROM marts.mart_top_pulses {_CAPPED}",
+            ("mart_top_pulses",),
+            id="date_part-unit-word",
+        ),
+        pytest.param(
+            "select extract('timezone_hour' from created) from marts.mart_top_pulses",
+            f"SELECT EXTRACT('timezone_hour' FROM created) FROM marts.mart_top_pulses {_CAPPED}",
+            ("mart_top_pulses",),
+            id="extract-unit-string-word",
+        ),
+        pytest.param(
+            "select extract(epoch from created) from marts.mart_top_pulses",
+            f"SELECT EXTRACT(EPOCH FROM created) FROM marts.mart_top_pulses {_CAPPED}",
+            ("mart_top_pulses",),
+            id="extract-unit-word",
         ),
     ],
 )
@@ -654,23 +1930,265 @@ def test_fetch_rows_only_is_accepted_and_capped() -> None:
 @pytest.mark.parametrize(
     ("sql", "reason"),
     [
-        # sqlglot keeps only the leading number and unit: Postgres reads 1 day 12:00:00.
+        # sqlglot writes interval text it reads as one number and unit its own way
+        # ('1 DAY'); Postgres reads the same interval, but the text differs.
         pytest.param(
-            "select interval '1 day 12:00'",
-            "rendering changes an interval literal: '1 day 12:00'",
-            id="interval-time-part-dropped",
+            "select interval 'P1D'",
+            "rendering changes an interval literal: 'p1d'",
+            id="interval-iso-8601",
         ),
-        # Postgres reads '7 days ago' as -7 days; the rendering says +7 days.
         pytest.param(
-            "select now() - interval '7 days ago'",
-            "rendering changes an interval literal: '7 days ago'",
-            id="interval-ago-dropped",
+            "select interval '+1 day'",
+            "rendering changes an interval literal: '+1 day'",
+            id="interval-plus-sign",
         ),
-        # An error in Postgres; the rendering would run as 1 day.
         pytest.param(
-            "select interval '1 day x'",
-            "rendering changes an interval literal: '1 day x'",
-            id="interval-bad-text-dropped",
+            "select interval '@ 1 day'",
+            "rendering changes an interval literal: '@ 1 day'",
+            id="interval-at-sign",
+        ),
+        pytest.param(
+            "select interval '- 1 day'",
+            "rendering changes an interval literal: '- 1 day'",
+            id="interval-spaced-minus",
+        ),
+        # A field word after a string that doesn't follow INTERVAL: Postgres
+        # rejects the text (the word needs AS as a column label), while sqlglot
+        # 30.40.0 writes it as an alias ('12' AS hour) and the rendering runs
+        # with '12' read as 12 seconds (30.21.0 folded it into an interval).
+        pytest.param(
+            "select count(*) from marts.mart_top_pulses "
+            "where created > (select now() - interval '7' day + '12' hour)",
+            "rendering changes an interval literal: '12 hour'",
+            id="field-word-after-a-second-string-in-a-filter",
+        ),
+        pytest.param(
+            "select interval '1' day + '2' hour",
+            "rendering changes an interval literal: '2 hour'",
+            id="field-word-after-a-second-string-hour",
+        ),
+        pytest.param(
+            "select interval '1' day + '30' minute",
+            "rendering changes an interval literal: '30 minute'",
+            id="field-word-after-a-second-string-minute",
+        ),
+        pytest.param(
+            "select now() + '1' day",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-plain-string",
+        ),
+        pytest.param(
+            "select created + '1' day from marts.mart_top_pulses",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-plain-string-and-a-column",
+        ),
+        pytest.param(
+            "select now() + $$1$$ day",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-dollar-quoted-string",
+        ),
+        # A quoted "day" is a column alias to Postgres (1 second), never a field
+        # word; sqlglot reads it as the unit and writes '1 DAY'.
+        pytest.param(
+            "select interval '1' \"day\"",
+            "rendering changes an interval literal: '1'",
+            id="quoted-field-word",
+        ),
+        pytest.param(
+            "select now() - interval '7' \"day\"",
+            "rendering changes an interval literal: '7'",
+            id="quoted-field-word-in-arithmetic",
+        ),
+        # Rule 9 compares counts of literals, with no position, so an interval
+        # only the rendering has (interval ('12') hour or interval $$12$$ hour,
+        # which the token scan can't read, become INTERVAL '12 HOUR') would cancel
+        # one only the model's text has. Both field-word cases are refused outright.
+        pytest.param(
+            "select count(*), interval ('12') hour from marts.mart_top_pulses "
+            "where created > (select now() - interval '7' day + '12' hour)",
+            "rendering changes an interval literal: '12 hour'",
+            id="field-word-after-a-string-beside-a-parenthesized-interval",
+        ),
+        pytest.param(
+            "select count(*), interval $$12$$ hour from marts.mart_top_pulses "
+            "where created > (select now() - interval '7' day + '12' hour)",
+            "rendering changes an interval literal: '12 hour'",
+            id="field-word-after-a-string-beside-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select now() + '1' day, interval ('1') day",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-plain-string-beside-a-parenthesized-interval",
+        ),
+        pytest.param(
+            "select created + '1' day, interval $$1$$ day from marts.mart_top_pulses",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-plain-string-beside-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select now() - interval '7' \"day\", '7' day, interval $$7$$",
+            "rendering changes an interval literal: '7'",
+            id="quoted-field-word-beside-an-alias-and-a-dollar-quoted-interval",
+        ),
+        # A second string after an interval's field word: Postgres rejects the
+        # text, while sqlglot folds it into a second interval, so now() -
+        # interval '1' day '1' hour runs as CURRENT_TIMESTAMP - INTERVAL '1 DAY'
+        # + INTERVAL '1 HOUR' (now minus 23 hours).
+        pytest.param(
+            "select now() - interval '1' day '1' hour",
+            "rendering changes an interval literal: '1 hour'",
+            id="juxtaposed-interval-in-arithmetic",
+        ),
+        pytest.param(
+            "select interval '1' day '2' hour",
+            "rendering changes an interval literal: '2 hour'",
+            id="juxtaposed-interval",
+        ),
+        pytest.param(
+            "select count(*) from marts.mart_top_pulses "
+            "where created > now() - interval '7' day '12' hour",
+            "rendering changes an interval literal: '12 hour'",
+            id="juxtaposed-interval-in-a-filter",
+        ),
+        pytest.param(
+            "select now() - interval '1' day '30' minute '5' second",
+            "rendering changes an interval literal: '30 minute'",
+            id="juxtaposed-interval-three-parts",
+        ),
+        # A field word after a number: Postgres rejects the text (the word needs AS
+        # as a column label), while sqlglot 30.40.0 writes it as an alias (2 AS
+        # hour) and the rendering runs (current_date - 7 day as 7 days ago).
+        pytest.param(
+            "select now() - interval '1' day + 2 hour",
+            "rendering changes an interval literal: '2 hour'",
+            id="field-word-after-a-number-beside-an-interval",
+        ),
+        pytest.param(
+            "select now() - interval '1' day + 2.5 hour",
+            "rendering changes an interval literal: '2.5 hour'",
+            id="field-word-after-a-decimal",
+        ),
+        pytest.param(
+            "select interval '1' day * 2 hour",
+            "rendering changes an interval literal: '2 hour'",
+            id="field-word-after-a-factor",
+        ),
+        pytest.param(
+            "select current_date - 7 day",
+            "rendering changes an interval literal: '7 day'",
+            id="field-word-after-a-number-and-a-date",
+        ),
+        pytest.param(
+            "select created + 2 day from marts.mart_top_pulses",
+            "rendering changes an interval literal: '2 day'",
+            id="field-word-after-a-number-and-a-column",
+        ),
+        pytest.param(
+            "select current_date - 0x1F day",
+            "number must be plain decimal: '0x1F'",
+            id="field-word-after-a-hexadecimal-number",
+        ),
+        pytest.param(
+            "select current_date - .5 day",
+            "rendering changes an interval literal: '.5 day'",
+            id="field-word-after-a-decimal-with-no-leading-digit",
+        ),
+        # The same after a cast's type name (CAST(7 AS INT) AS day).
+        pytest.param(
+            "select now() - interval '1' day + 2::int day",
+            "rendering changes an interval literal: '2::int day'",
+            id="field-word-after-a-cast-beside-an-interval",
+        ),
+        pytest.param(
+            "select now() - interval '1' day + 2::int year",
+            "rendering changes an interval literal: '2::int year'",
+            id="field-word-after-a-cast-year",
+        ),
+        pytest.param(
+            "select current_date - 7::int day",
+            "rendering changes an interval literal: '7::int day'",
+            id="field-word-after-a-cast-and-a-date",
+        ),
+        pytest.param(
+            "select created + '2'::int hour from marts.mart_top_pulses",
+            """rendering changes an interval literal: "'2'::int hour\"""",
+            id="field-word-after-a-cast-string",
+        ),
+        pytest.param(
+            "select - (t.a + abs(2))::int::Double  Precision DAY from marts.mart_top_pulses t",
+            "rendering changes an interval literal: '(t.a + abs(2))::int::double precision day'",
+            id="field-word-after-a-chained-cast",
+        ),
+        pytest.param(
+            "select 1 + t.created::timestamp with time zone day from marts.mart_top_pulses t",
+            "rendering changes an interval literal: 't.created::timestamp with time zone day'",
+            id="field-word-after-a-cast-to-a-four-word-type",
+        ),
+        pytest.param(
+            "select created::timestamp(3) with time zone day from marts.mart_top_pulses",
+            "rendering changes an interval literal: 'created::timestamp(3) with time zone day'",
+            id="field-word-after-a-four-word-type-with-a-precision",
+        ),
+        pytest.param(
+            "select created::timestamp with t\N{LATIN SMALL LETTER DOTLESS I}me zone day "
+            "from marts.mart_top_pulses",
+            "rendering changes an interval literal: "
+            "'created::timestamp with t\N{LATIN SMALL LETTER DOTLESS I}me zone day'",
+            id="field-word-after-a-four-word-type-with-a-dotless-i",
+        ),
+        # The same after the type's modifier.
+        pytest.param(
+            "select 2::numeric(10, 2) day",
+            "rendering changes an interval literal: '2::numeric(10, 2) day'",
+            id="field-word-after-a-modifier",
+        ),
+        pytest.param(
+            "select now() - interval '1' day + 2::numeric(10, 2) day",
+            "rendering changes an interval literal: '2::numeric(10, 2) day'",
+            id="field-word-after-a-modifier-beside-an-interval",
+        ),
+        pytest.param(
+            "select current_date - 2::numeric(10, 2) day",
+            "rendering changes an interval literal: '2::numeric(10, 2) day'",
+            id="field-word-after-a-modifier-and-a-date",
+        ),
+        pytest.param(
+            "select created + 2::numeric(10, 2) hour from marts.mart_top_pulses",
+            "rendering changes an interval literal: '2::numeric(10, 2) hour'",
+            id="field-word-after-a-modifier-hour",
+        ),
+        pytest.param(
+            "select created::timestamp(3) day from marts.mart_top_pulses",
+            "rendering changes an interval literal: 'created::timestamp(3) day'",
+            id="field-word-after-a-precision",
+        ),
+        pytest.param(
+            "select interval $$1$$ day",
+            "rendering changes an interval literal: '1 day'",
+            id="field-word-after-a-dollar-quoted-interval",
+        ),
+        # The same quoted "day" after a dollar-quoted interval string.
+        pytest.param(
+            'select interval $$1$$ "day"',
+            "rendering changes an interval literal: '1'",
+            id="quoted-field-word-after-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            'select now() - interval $$7$$ "day"',
+            "rendering changes an interval literal: '7'",
+            id="quoted-field-word-after-a-dollar-quoted-interval-in-arithmetic",
+        ),
+        # Right after an interval's string or number, sqlglot reads MINUTE with a
+        # dotless i as the field, where Postgres rejects the text.
+        pytest.param(
+            "select now() - interval '1' day '1' m\N{LATIN SMALL LETTER DOTLESS I}nute",
+            "rendering changes an interval literal: '1 m\N{LATIN SMALL LETTER DOTLESS I}nute'",
+            id="dotless-i-field-word-after-a-second-string",
+        ),
+        pytest.param(
+            "select interval 1 m\N{LATIN SMALL LETTER DOTLESS I}nute",
+            "rendering changes an interval literal: '1 m\N{LATIN SMALL LETTER DOTLESS I}nute'",
+            id="dotless-i-field-word-after-a-number",
         ),
         # Postgres prints '%Y' as '%6'; the rendering would print the year.
         pytest.param(
@@ -725,6 +2243,59 @@ def test_literal_the_rendering_changes_is_refused(sql: str, reason: str) -> None
 @pytest.mark.parametrize(
     "sql",
     [
+        # Rule 8 replaces each of these counts, so a literal inside one is in the
+        # model's text only and would cancel the one only the rendering has:
+        # Postgres reads interval $$1.5$$ hour as 1 hour, the rendering as 1:30.
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "limit (extract(epoch from interval '1.5 hour'))::int",
+            id="fraction-after-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            'select now() - interval $$1$$ "day" from marts.mart_top_pulses '
+            "limit extract(day from interval '1 day')::int",
+            id="quoted-field-word",
+        ),
+        pytest.param(
+            "select now() - interval '7' days, interval $$7$$ from marts.mart_top_pulses "
+            "limit (extract(epoch from interval '7 days'))::int",
+            id="plural-unit-read-as-a-label",
+        ),
+        pytest.param(
+            "select count(*) from marts.mart_top_pulses "
+            "where created > now() - interval '1' day '12' hours "
+            "limit (extract(epoch from interval '12 hours'))::int",
+            id="juxtaposed-interval-with-a-plural-unit",
+        ),
+        pytest.param(
+            "select now() - interval $$36 hours$$ day "
+            "limit (extract(epoch from interval '36 hours day'))::int",
+            id="units-then-day-in-a-dollar-quoted-interval",
+        ),
+        pytest.param(
+            "select now() - interval ('36 hours') day "
+            "limit (extract(epoch from interval '36 hours day'))::int",
+            id="units-then-day-in-a-parenthesized-interval",
+        ),
+        pytest.param(
+            "select now() - interval $$1.5$$ hour from marts.mart_top_pulses "
+            "fetch first (extract(epoch from interval '1.5 hour')::int) rows only",
+            id="fetch-count",
+        ),
+        pytest.param(
+            "select to_char(created, 'YYYY') from marts.mart_top_pulses "
+            "limit length(to_char(current_date, 'YYYY'))",
+            id="to_char-format",
+        ),
+    ],
+)
+def test_replaced_outer_limit_that_holds_a_literal_is_refused(sql: str) -> None:
+    assert _reason(sql) == "outer limit holds an interval or to_char literal"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         # sqlglot converts a string anywhere in the format argument ('%Y' to 'YYYY'),
         # which the token check can't see once the string is nested.
         pytest.param("select to_char(current_date, ('%Y'))", id="parenthesized"),
@@ -738,6 +2309,88 @@ def test_to_char_format_that_is_not_one_string_literal_is_refused(sql: str) -> N
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # The rendering drops the first interval literal and writes the dollar-quoted
+        # one as INTERVAL '1.5 HOUR', so each cancels the other in the comparison.
+        pytest.param(
+            "select fetch interval '1.5 hour', * from (select interval $$1.5$$ hour) s",
+            id="beside-fetch-as-a-column",
+        ),
+        pytest.param(
+            "select array::numeric(interval '1.5 hour')[1, 2], interval $$1.5$$ hour",
+            id="beside-a-modifier-of-array",
+        ),
+        pytest.param(
+            "select * from (select 1 union with x as (select interval '1.5 hour') select 2 "
+            "except select 3) t, (select interval $$1.5$$ hour) s",
+            id="beside-a-with-after-union",
+        ),
+    ],
+)
+def test_interval_literal_that_is_not_one_plain_string_is_refused(sql: str) -> None:
+    assert _reason(sql) == "interval literal must be one plain string"
+
+
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        # The check is the last one, so these keep the reasons they had before it.
+        ("select interval $$1.5$$ hour", "rendering changes an interval literal: '1.5 hour'"),
+        ("select interval ('1.5 hour')", "rendering is not stable"),
+    ],
+    ids=["dollar-quoted", "parenthesized"],
+)
+def test_interval_literal_refused_by_an_earlier_rule_keeps_its_reason(
+    sql: str, reason: str
+) -> None:
+    assert _reason(sql) == reason
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        ("select '1 day'::interval", f"SELECT CAST('1 day' AS INTERVAL) {_CAPPED}"),
+        ("select cast('1 day' as interval)", f"SELECT CAST('1 day' AS INTERVAL) {_CAPPED}"),
+        ("select interval '1 day'", f"SELECT INTERVAL '1 DAY' {_CAPPED}"),
+        ("select interval '7' day", f"SELECT INTERVAL '7 DAY' {_CAPPED}"),
+        # INTERVAL as a name starts no literal.
+        (
+            "select interval from (select 1 as interval) t",
+            f"SELECT interval FROM (SELECT 1 AS interval) AS t {_CAPPED}",
+        ),
+        (
+            "select t.interval from (select 1 as interval) t order by interval",
+            f"SELECT t.interval FROM (SELECT 1 AS interval) AS t ORDER BY interval {_CAPPED}",
+        ),
+        (
+            "select now() - interval from (select interval '1 day' as interval) t",
+            "SELECT CURRENT_TIMESTAMP - interval "
+            f"FROM (SELECT INTERVAL '1 DAY' AS interval) AS t {_CAPPED}",
+        ),
+        (
+            "with interval as (select 1 as a) select * from interval",
+            f"WITH interval AS (SELECT 1 AS a) SELECT * FROM interval {_CAPPED}",
+        ),
+    ],
+    ids=[
+        "cast-operator",
+        "cast",
+        "plain-string",
+        "whole-number-and-a-field-word",
+        "name",
+        "name-after-a-dot-and-in-order-by",
+        "name-in-arithmetic",
+        "cte-name",
+    ],
+)
+def test_interval_that_starts_no_literal_or_one_plain_string_is_accepted(
+    sql: str, rendering: str
+) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
     ("sql", "rendering"),
     [
         # A change of case alone doesn't count: Postgres reads interval text either way.
@@ -748,6 +2401,84 @@ def test_to_char_format_that_is_not_one_string_literal_is_refused(sql: str) -> N
         (
             "select to_char(current_date, 'YYYY-MM')",
             f"SELECT TO_CHAR(CURRENT_DATE, 'YYYY-MM') {_CAPPED}",
+        ),
+        # sqlglot 30.40.0 writes interval text that isn't one number and unit back
+        # as the model wrote it, so Postgres reads what the model wrote (1 day
+        # 12:00:00, -7 days, an input error). A sqlglot that rewrites them again
+        # fails here first, and rule 9 refuses the rewritten query.
+        pytest.param(
+            "select interval '1 day 12:00'",
+            f"SELECT INTERVAL '1 day 12:00' {_CAPPED}",
+            id="interval-time-part-kept",
+        ),
+        pytest.param(
+            "select now() - interval '7 days ago'",
+            f"SELECT CURRENT_TIMESTAMP - INTERVAL '7 days ago' {_CAPPED}",
+            id="interval-ago-kept",
+        ),
+        pytest.param(
+            "select interval '1 day x'",
+            f"SELECT INTERVAL '1 day x' {_CAPPED}",
+            id="interval-bad-text-kept",
+        ),
+        # A field word after AS is a column label to Postgres too, and a number
+        # with no field word after it stays a number beside an interval.
+        pytest.param("select 2 as day", f"SELECT 2 AS day {_CAPPED}", id="number-as-field-word"),
+        pytest.param(
+            'select 2 "day"', f'SELECT 2 AS "day" {_CAPPED}', id="quoted-label-after-a-number"
+        ),
+        pytest.param(
+            "select 2::int as day",
+            f"SELECT CAST(2 AS INT) AS day {_CAPPED}",
+            id="cast-as-field-word",
+        ),
+        pytest.param(
+            "select current_date - 7::int",
+            f"SELECT CURRENT_DATE - CAST(7 AS INT) {_CAPPED}",
+            id="cast-in-arithmetic",
+        ),
+        pytest.param(
+            "select cast(2 as int) day",
+            f"SELECT CAST(2 AS INT) AS day {_CAPPED}",
+            id="field-word-after-a-parenthesis",
+        ),
+        pytest.param(
+            "select 2::numeric(10, 2) as day",
+            f"SELECT CAST(2 AS DECIMAL(10, 2)) AS day {_CAPPED}",
+            id="modifier-as-field-word",
+        ),
+        pytest.param(
+            "select 2::numeric(10, 2) days",
+            f"SELECT CAST(2 AS DECIMAL(10, 2)) AS days {_CAPPED}",
+            id="label-after-a-modifier",
+        ),
+        pytest.param(
+            'select 2::numeric(10, 2) "day"',
+            f'SELECT CAST(2 AS DECIMAL(10, 2)) AS "day" {_CAPPED}',
+            id="quoted-label-after-a-modifier",
+        ),
+        pytest.param(
+            "select created::timestamp(3) with time zone from marts.mart_top_pulses",
+            f"SELECT CAST(created AS TIMESTAMPTZ(3)) FROM marts.mart_top_pulses {_CAPPED}",
+            id="four-word-type-with-a-precision",
+        ),
+        # With a dotless i it is no field word, so Postgres takes it as a label.
+        pytest.param(
+            "select 2 m\N{LATIN SMALL LETTER DOTLESS I}nute",
+            f"SELECT 2 AS m\N{LATIN SMALL LETTER DOTLESS I}nute {_CAPPED}",
+            id="label-that-only-upper-cases-to-a-field-word",
+        ),
+        # The same after a cast, whatever its operand.
+        pytest.param(
+            "select hour::int m\N{LATIN SMALL LETTER DOTLESS I}nute from (select 1 as hour) t",
+            f"SELECT CAST(hour AS INT) AS m\N{LATIN SMALL LETTER DOTLESS I}nute "
+            f"FROM (SELECT 1 AS hour) AS t {_CAPPED}",
+            id="label-that-only-upper-cases-to-a-field-word-after-a-cast",
+        ),
+        pytest.param(
+            "select created - interval '1' day * 2 from marts.mart_top_pulses",
+            f"SELECT created - INTERVAL '1 DAY' * 2 FROM marts.mart_top_pulses {_CAPPED}",
+            id="interval-times-a-number",
         ),
     ],
 )
