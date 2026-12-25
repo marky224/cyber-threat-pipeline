@@ -196,15 +196,19 @@ resource "aws_cloudfront_distribution" "site" {
   # rather than the raw S3 XML error. The rewrite function above is
   # what makes valid sub-routes like /analyst-brief resolve to the
   # right file; this fallback only kicks in for truly missing paths.
+  # The status must stay 404: Evidence requests an all-queries.json that
+  # pages without queries don't have, and with a 200 it parses the home
+  # page as JSON and the page's scripts stop (S3 answers 403 for a
+  # missing key, since CloudFront may read the bucket but not list it).
   custom_error_response {
     error_code         = 403
-    response_code      = 200
+    response_code      = 404
     response_page_path = "/index.html"
   }
 
   custom_error_response {
     error_code         = 404
-    response_code      = 200
+    response_code      = 404
     response_page_path = "/index.html"
   }
 
