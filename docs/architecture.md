@@ -23,7 +23,7 @@ flowchart TB
     subgraph Neon["Neon Postgres · pgbouncer-pooled"]
         Raw[("raw schema")]
         Marts[("marts schema")]
-        Audit[("pipeline.runs<br/>pipeline.state")]
+        Audit[("pipeline.runs<br/>pipeline.state<br/>pipeline.brief_evals")]
     end
 
     subgraph Transform["dbt Core · isolated env"]
@@ -63,7 +63,7 @@ flowchart TB
     OIDC --> S3 --> CF
     Ingest -.audit row.-> Audit
     DBT -.audit row.-> Audit
-    Analysis -.audit row.-> Audit
+    Analysis -.grounding scores.-> Audit
     Audit -.grafana_ro.-> Dash
     Marts -.grafana_ro.-> Dash
     Marts -.analyst_ro · 11 marts only.-> Analyst
@@ -144,7 +144,7 @@ Terraformed end-to-end:
 - **CloudFront** distribution + **ACM** certificate + **Route 53** record — fronting `cyber-intel.markandrewmarquez.com`.
 - **GitHub OIDC provider** + **IAM deploy role** — assumed by `pipeline.yml` via `aws-actions/configure-aws-credentials` (pinned to a commit SHA; Dependabot bumps it). No static keys exist in repo secrets. The role's trust policy pins to `ref:refs/heads/main` + `environment:production`.
 
-The OIDC provider is a `data` lookup (not a `resource`) so the same Terraform applies cleanly whether the AWS account already has a GitHub OIDC provider or not.
+The OIDC provider is a `data` lookup (not a `resource`): an AWS account has only one for GitHub, and other projects may share it. The account must already have it; the Terraform doesn't create it.
 
 ### Observability — Grafana Cloud (`monitoring/`)
 

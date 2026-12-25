@@ -52,7 +52,7 @@ Both surfaces are refreshed every Monday by the weekly cron in `.github/workflow
 These two surfaces are deliberately separated:
 
 - **Evidence.dev — the analysis.** Point-in-time, narrative, "what the threat intel *says*." Queries Postgres at build time, bakes results into a static site. Recruiter-facing.
-- **Grafana Cloud — the operations.** Time-series, live, "is the pipeline healthy and can I *trust* the data," with alerting. Backed by a read-only Neon role scoped to `marts` and `pipeline_runs`.
+- **Grafana Cloud — the operations.** Time-series, live, "is the pipeline healthy and can I *trust* the data," with alerting. Backed by a read-only Neon role scoped to `marts`, `pipeline.runs` and `pipeline.brief_evals`.
 
 The litmus test: *is this about what the data **means** (→ Evidence) or about the **health** of the pipeline / data asset (→ Grafana)?*
 
@@ -75,7 +75,7 @@ Every stage is reproducible locally with the same `make` target — local dev an
 
 **A read-only analyst.** `make ask` turns a plain-English question into one SQL query that Grok writes, and the query never runs as written. A guard parses it and allows one query over the 11 marts, with allow-listed syntax, functions and casts and no escape strings; the runner executes the guard's own rendering, with a row cap, in a `READ ONLY` transaction with a 5-second timeout. It connects as `analyst_login`, a member of `analyst_ro`, which of the pipeline's schemas can read only the 11 marts: no `raw`, no `pipeline`, and no staging views. Postgres's system catalogs stay readable to every role, as they always are; the guard refuses any query that names them. The model sees a schema card and its own query's rows, never a credential, and everything it writes is printed with control characters escaped.
 
-**OIDC-only AWS access.** Site deploys assume an IAM role via GitHub's OIDC provider — no long-lived AWS keys in repo secrets. The trust policy is pinned to `ref:refs/heads/main` + `environment:production`, and the OIDC provider itself is a Terraform `data` lookup so the same code works whether the AWS account already has one or not.
+**OIDC-only AWS access.** Site deploys assume an IAM role via GitHub's OIDC provider — no long-lived AWS keys in repo secrets. The trust policy is pinned to `ref:refs/heads/main` + `environment:production`, and the OIDC provider itself is a Terraform `data` lookup, so the account must already have one and other projects can share it.
 
 ## Stack
 
@@ -108,7 +108,7 @@ monitoring/                 Grafana dashboard (8 panels) + alerts (6 rules) as c
 infra/                      Terraform · S3 + CloudFront + ACM + Route 53 + GitHub OIDC deploy role · no static AWS keys
 tests/                      pytest
 docs/                       architecture.md (annotated diagram) + screenshots/
-.github/workflows/          ci.yml (push/PR · 6 checks) + pipeline.yml (weekly cron + dispatch)
+.github/workflows/          ci.yml (push/PR · 5 jobs) + gitleaks.yml (push/PR) + pipeline.yml (weekly cron + dispatch)
 ```
 
 ## Local development

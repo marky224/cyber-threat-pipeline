@@ -52,7 +52,6 @@ so run it as the owner dbt builds as. Apply it before deploying a
    ALTER ROLE grafana_login LOGIN;
    ```
    Store the generated password in Grafana Cloud's data-source config.
-   See the runbook (private) for details.
 5. Create the analyst's login through psql on the owner URL, never in Neon's
    SQL editor or on its Roles page (the Console only resets its password,
    below). Neon refuses psql's `\password` ("Neon only supports being given

@@ -7,9 +7,9 @@
 # and never lands in this file.
 #
 # Operator checklist (also in README.md §1):
-#   1. Create the `grafana_login` Postgres user out-of-band against Neon:
-#        CREATE USER grafana_login WITH PASSWORD '<generated>' IN ROLE grafana_ro;
-#      (the `grafana_ro` GROUP role is created by sql/30_grafana_role.sql).
+#   1. Create the `grafana_login` Postgres login: step 4 of sql/README.md
+#      (its real password never goes in SQL; the `grafana_ro` GROUP role is
+#      created by sql/30_grafana_role.sql).
 #   2. Capture the Neon pooled host + DB name; replace placeholders below.
 #   3. Paste the generated password into Grafana Cloud's secret field — NOT
 #      this file.
