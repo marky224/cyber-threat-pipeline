@@ -38,11 +38,20 @@ so run it as the owner dbt builds as. Apply it before deploying a
 1. Enable Neon, create a project + database (free tier is fine).
 2. Capture the **pooled** connection string and store as `NEON_DATABASE_URL`.
 3. Apply this DDL once with the command above.
-4. Create the Grafana login user manually:
+4. Create the Grafana login through psql on the owner URL. As in step 5, and
+   for the reasons given there, its real password never goes in SQL: the role
+   gets a throwaway one while it can't log in, and Neon generates the real one.
    ```sql
-   CREATE USER grafana_login WITH PASSWORD '<paste-secret>' IN ROLE grafana_ro;
+   CREATE ROLE grafana_login LOGIN IN ROLE grafana_ro;
+   ALTER ROLE grafana_login NOLOGIN;
+   ALTER ROLE grafana_login WITH PASSWORD '<throwaway: letters and digits>';
    ```
-   Store `grafana_login`'s password in Grafana Cloud's data-source config.
+   In the Neon Console, open the branch's roles and reset `grafana_login`'s
+   password. Then, back in psql:
+   ```sql
+   ALTER ROLE grafana_login LOGIN;
+   ```
+   Store the generated password in Grafana Cloud's data-source config.
    See the runbook (private) for details.
 5. Create the analyst's login through psql on the owner URL, never in Neon's
    SQL editor or on its Roles page (the Console only resets its password,

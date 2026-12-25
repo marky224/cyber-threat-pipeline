@@ -75,7 +75,7 @@ After provisioning, click **Save & test** — Grafana reports
 
 - `sslmode: require` is missing (Neon refuses non-SSL).
 - The Neon host string is the un-pooled endpoint (use the pooled host).
-- `postgresVersion` mis-set — Neon ships Postgres 15.x as of writing;
+- `postgresVersion` mis-set — production Neon runs Postgres 17 (`1700`);
   adjust if it's bumped.
 
 ## Import the dashboard

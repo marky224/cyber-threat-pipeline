@@ -84,12 +84,13 @@ Neither feed needs a key. Both are treated as untrusted input; see `enrichment/`
 
 ### Orchestration
 
-**GitHub Actions** — two workflows:
+**GitHub Actions** — three workflows:
 
-- `ci.yml` runs on every push/PR: lint (ruff), type-check (mypy, strict), unit tests (pytest), gitleaks, dbt build+test, Evidence build, terraform validate.
-- `pipeline.yml` runs weekly (Mon 13:23 UTC) and on manual dispatch: ingest → enrich → transform → analyse → publish. This is the *only* mechanism that writes to production Neon or deploys to AWS.
+- `ci.yml` runs on every PR and every push to `main`: lint (ruff), type-check (mypy, strict), unit tests (pytest), dbt build+test, Evidence build, a syntax check of the Grafana files, terraform validate.
+- `gitleaks.yml` scans for committed secrets on the same triggers.
+- `pipeline.yml` runs weekly (Mon 13:23 UTC) and on manual dispatch: ingest → enrich → transform → analyse → publish. It is the only automated path that writes to production Neon or publishes the site. By hand, the operator applies the `sql/` files, creates the two database logins ([`sql/README.md`](../sql/README.md)) and applies the Terraform in `infra/`.
 
-No other scheduler exists. The Makefile is the single source of truth for stage commands; both workflows invoke `make <target>`.
+No other scheduler exists. The Makefile is the single source of truth for stage commands; `pipeline.yml` runs every stage as `make <target>`.
 
 ### Python application (`cyber_threat_pipeline/`)
 
@@ -101,7 +102,7 @@ Python 3.12, managed by `uv` (lockfile is authoritative). Five subpackages:
 - `analysis/` — LLM analyst brief. Reads from `marts`, prompts the configured **primary** and **secondary** providers (Claude · Grok · GPT · Gemini · local Ollama), writes a side-by-side markdown page consumed by Evidence.
 - `analyst/` — the threat-data analyst, the operator's command line (`make ask`, `make analyst-eval`, `make analyst-check`), not part of the weekly run. A plain-English question goes to Grok for one SQL query; a guard parses it with sqlglot and allows one query over the 11 marts, with allow-listed syntax, functions and casts; the runner executes the guard's own rendering, never the model's text, in a `READ ONLY` transaction as `analyst_login`; Grok then explains the rows. An eval runs 30 gold questions with hand-checked SQL and scores each answer by comparing query results, with tokens and dollars per call.
 
-The analyst brief is provider-agnostic by design: a single env-var (`ANALYSIS_PRIMARY_PROVIDER`) swaps the model behind the brief, and any two providers render in tabbed comparison on the same input. Claude is the production primary; the code default is `local` (Ollama) so dev/CI runs without any cloud API keys.
+The analyst brief is provider-agnostic by design: `ANALYSIS_PROVIDERS`, a comma-separated list, picks the models behind the brief, and each one listed renders its own block from the same input. Production runs Claude only. When the list is empty, the older `ANALYSIS_PRIMARY_PROVIDER` / `ANALYSIS_SECONDARY_PROVIDER` pair is used, and both default to `local` (Ollama), so dev/CI runs without any cloud API keys.
 
 ### Warehouse — Neon Postgres
 
@@ -141,7 +142,7 @@ Terraformed end-to-end:
 
 - **S3** bucket (`cyber-threat-pipeline-site`) — origin for the static site.
 - **CloudFront** distribution + **ACM** certificate + **Route 53** record — fronting `cyber-intel.markandrewmarquez.com`.
-- **GitHub OIDC provider** + **IAM deploy role** — assumed by `pipeline.yml` via `aws-actions/configure-aws-credentials@v4`. No static keys exist in repo secrets. The role's trust policy pins to `ref:refs/heads/main` + `environment:production`.
+- **GitHub OIDC provider** + **IAM deploy role** — assumed by `pipeline.yml` via `aws-actions/configure-aws-credentials` (pinned to a commit SHA; Dependabot bumps it). No static keys exist in repo secrets. The role's trust policy pins to `ref:refs/heads/main` + `environment:production`.
 
 The OIDC provider is a `data` lookup (not a `resource`) so the same Terraform applies cleanly whether the AWS account already has a GitHub OIDC provider or not.
 
@@ -202,8 +203,8 @@ Any stage failure writes a `failed` row to `pipeline.runs` and trips the `ctp-ru
 | Enrichment → CISA / FIRST | HTTPS GET only, no credentials sent; the `pipeline.yml` step blanks the AWS credentials in its environment. Responses are size-capped and validated whole before anything is written. |
 | LLM providers → Neon (the brief) | Providers never see the database — the brief's analysis step fetches data first, then sends a synthesized prompt. |
 | Threat-data analyst → Neon | A model writes SQL that runs on Neon, through `analyst_login` only (a member of `analyst_ro`, which of the pipeline's schemas can read only the 11 marts; Postgres's system catalogs stay readable to every role, and the guard refuses any query that names them). The guard checks the query and the runner executes the guard's own rendering, with its outer LIMIT capped at 1,001 rows, in a `READ ONLY` transaction with a 5 s statement timeout, sent by the extended protocol so the server runs one statement only. The model sees the schema card and its own query's rows, never a credential; everything it writes is printed with control characters escaped. |
-| `_private/` content | Never crosses the public boundary: private material is kept out of git by per-checkout excludes, and `.gitignore` excludes `.env`. CI runs `gitleaks` on every push. |
+| `_private/` content | Never crosses the public boundary: private material is kept out of git by `.gitignore` and per-checkout excludes, and `.gitignore` excludes `.env` too. `gitleaks` runs on every PR and every push to `main`. |
 
 ## Why this shape
 
-The narrative answers to "why like this, not differently" live in the [Key engineering decisions](../README.md#key-engineering-decisions) section of the README. The seven phase specs that govern each component are private (not shipped); each subdirectory of this repo has a focused README that documents its own conventions.
+The narrative answers to "why like this, not differently" live in the [Key engineering decisions](../README.md#key-engineering-decisions) section of the README. The phase specs that govern each component are private (not shipped); each subdirectory of this repo has a focused README that documents its own conventions.
