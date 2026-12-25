@@ -1,7 +1,8 @@
 """pipeline.runs lifecycle: stale sweep + run() context manager + RunHandle.
 
 Spec: phase 02 §8. ``python -m cyber_threat_pipeline.core.runs``
-is ``make record-dbt`` (spec 07 §3).
+is ``make record-dbt`` (spec 07 §3); with ``record-failure`` it is
+``make record-failure``.
 """
 
 from __future__ import annotations
@@ -223,6 +224,44 @@ def main(results_path: str = "transform/target/run_results.json") -> None:
         )
 
 
+def record_failure(conn: psycopg.Connection, *, run_id: int, error_message: str) -> bool:
+    """Turn a run that ingest closed as 'success' into 'failed'. Returns whether it changed.
+
+    Ingest opens and closes the row, so without this a dbt, brief or publish
+    failure leaves the run looking healthy. Only a 'success' row changes: a run
+    ingest already marked failed keeps its own error. finished_at and
+    duration_seconds stay ingest's.
+    """
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE pipeline.runs
+               SET status = 'failed', error_message = %s
+             WHERE id = %s AND status = 'success';
+            """,
+            (error_message[:2048], run_id),
+        )
+        return cur.rowcount == 1
+
+
+def main_failure() -> None:
+    """``make record-failure``: mark the latest pipeline.runs row failed.
+
+    The weekly workflow runs this only when a step after a successful ingest
+    failed or was cancelled, so the latest row is this run's. RUN_URL, if set,
+    goes into the error message.
+    """
+    where = os.environ.get("RUN_URL") or "the run's log"
+    with psycopg.connect(os.environ["NEON_DATABASE_URL"]) as conn:
+        run_id = latest_run_id(conn)
+        if run_id is None:
+            sys.exit("no pipeline.runs row to update — ingest step must have failed")
+        changed = record_failure(
+            conn, run_id=run_id, error_message=f"a step after ingest failed; see {where}"
+        )
+    print(f"run {run_id}: " + ("marked failed" if changed else "left as it was (not 'success')"))
+
+
 def detect_git_sha() -> str | None:
     """Prefer GITHUB_SHA (CI); fall back to git rev-parse; None if neither works."""
     sha = os.environ.get("GITHUB_SHA")
@@ -241,4 +280,7 @@ def _json(obj: object) -> str | None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["record-failure"]:
+        main_failure()
+    else:
+        main()

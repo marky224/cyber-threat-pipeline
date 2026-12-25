@@ -5,6 +5,12 @@ Requires NEON_DATABASE_URL pointing at a postgres:15 with sql/ applied
 
 from __future__ import annotations
 
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
 import psycopg
 import pytest
 
@@ -306,3 +312,97 @@ def test_main_records_counts_on_latest_row(
             (run_id,),
         )
         assert cur.fetchone() == (1, 2, 3, 4)
+
+
+# ---------------------------------------------------------------------------
+# `make record-failure`: a step after ingest failed
+# ---------------------------------------------------------------------------
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _run_failure_alert_count(conn: psycopg.Connection) -> int:
+    """What the committed ctp-run-failure alert query returns."""
+    text = (REPO / "monitoring" / "alerts.yaml").read_text(encoding="utf-8")
+    rule = text[text.index("uid: ctp-run-failure") :]
+    sql = re.search(r"rawSql: \|\n((?:\s{16}.*\n)+)", rule)
+    assert sql is not None
+    with conn.cursor() as cur:
+        cur.execute(sql.group(1))
+        row = cur.fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_record_failure_turns_a_closed_success_into_failed(pg_conn: psycopg.Connection) -> None:
+    from cyber_threat_pipeline.core.runs import record_failure
+
+    with run(pg_conn, trigger="local", git_sha=None) as handle:
+        run_id = handle.id
+    _, _, duration = _status(pg_conn, run_id)
+    assert _run_failure_alert_count(pg_conn) == 0
+
+    assert record_failure(pg_conn, run_id=run_id, error_message="x" * 5000) is True
+
+    assert _status(pg_conn, run_id) == ("failed", "x" * 2048, duration)
+    assert _run_failure_alert_count(pg_conn) == 1
+
+
+def test_record_failure_keeps_the_error_ingest_wrote(pg_conn: psycopg.Connection) -> None:
+    from cyber_threat_pipeline.core.runs import record_failure
+
+    with (
+        pytest.raises(RuntimeError),
+        run(pg_conn, trigger="local", git_sha=None) as handle,
+    ):
+        run_id = handle.id
+        raise RuntimeError("otx down")
+
+    assert record_failure(pg_conn, run_id=run_id, error_message="later step") is False
+    assert _status(pg_conn, run_id)[:2] == ("failed", "otx down")
+
+
+def test_record_failure_command_marks_only_the_latest_row(
+    pg_conn: psycopg.Connection, pg_url: str
+) -> None:
+    ids = []
+    for _ in range(2):
+        with run(pg_conn, trigger="local", git_sha=None) as handle:
+            ids.append(handle.id)
+
+    out = subprocess.run(
+        [sys.executable, "-m", "cyber_threat_pipeline.core.runs", "record-failure"],
+        env={**os.environ, "NEON_DATABASE_URL": pg_url, "RUN_URL": "https://example.test/runs/7"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert out.stdout.strip() == f"run {ids[1]}: marked failed"
+    assert _status(pg_conn, ids[0])[0] == "success"
+    assert _status(pg_conn, ids[1])[:2] == (
+        "failed",
+        "a step after ingest failed; see https://example.test/runs/7",
+    )
+
+
+def test_record_failure_exits_when_no_run_row(
+    pg_conn: psycopg.Connection, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cyber_threat_pipeline.core.runs import main_failure
+
+    monkeypatch.setenv("NEON_DATABASE_URL", pg_url)
+    with pytest.raises(SystemExit) as exc:
+        main_failure()
+    assert exc.value.code == "no pipeline.runs row to update — ingest step must have failed"
+
+
+def test_weekly_workflow_marks_the_run_failed_only_after_ingest_succeeded() -> None:
+    """The step is the job's last, so it sees every later failure, and it needs ingest's outcome."""
+    text = (REPO / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    steps = re.split(r"\n      - name: ", text)
+    assert steps[-1].startswith("Mark the run failed\n")
+    assert "if: ${{ (failure() || cancelled()) && steps.ingest.outcome == 'success' }}" in steps[-1]
+    assert "run: make record-failure" in steps[-1]
+    [ingest] = [s for s in steps if "run: make ingest" in s]
+    assert "\n        id: ingest\n" in ingest

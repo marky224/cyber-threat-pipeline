@@ -190,7 +190,7 @@ The Grafana datasource is the `grafana_ro` Neon role. The dashboard and alerts a
      → evaluates alert rules every 900s
 ```
 
-Any stage failure writes a `failed` row to `pipeline.runs` and trips the `ctp-run-failure` alert.
+If ingest or any later step fails, the run's `pipeline.runs` row is marked `failed` (`make record-failure` for the later steps), which trips the `ctp-run-failure` alert. The enrich step is warn-only and never fails the run.
 
 ## Trust boundaries
 
