@@ -31,13 +31,10 @@ canonical SQL, alert semantics, and the eight acceptance criteria.
 Grafana connects to Neon via a dedicated login user **with the
 `grafana_ro` group role**, scoped to `marts.*`, `pipeline.runs` and `pipeline.brief_evals` only.
 The role is created by `sql/30_grafana_role.sql`; the login user is a
-separate one-time creation against Neon (the password never lands in this
-repo):
-
-```sql
--- Run once against the live Neon DB (psql or Neon's SQL editor):
-CREATE USER grafana_login WITH PASSWORD '<generated-strong-password>' IN ROLE grafana_ro;
-```
+separate one-time creation against Neon: follow step 4 of
+[`sql/README.md`](../sql/README.md#bootstrapping-a-new-neon-database). It
+runs in psql, and Neon generates the real password, so the password never
+goes in SQL or in this repo.
 
 Capture the password into a password manager and into Grafana Cloud's
 secret store at provisioning time (next step). The `grafana_ro` role
@@ -75,8 +72,8 @@ After provisioning, click **Save & test** — Grafana reports
 
 - `sslmode: require` is missing (Neon refuses non-SSL).
 - The Neon host string is the un-pooled endpoint (use the pooled host).
-- `postgresVersion` mis-set — production Neon runs Postgres 17 (`1700`);
-  adjust if it's bumped.
+- `postgresVersion` mis-set — production Neon runs Postgres 17, which
+  Grafana's `15+` (`1500`) covers.
 
 ## Import the dashboard
 

@@ -16,7 +16,7 @@ flowchart TB
     subgraph App["Python ETL · uv · Python 3.12"]
         Ingest["ingestion<br/>extract → transform → load<br/>watermark-driven upsert"]
         Enrich["enrichment<br/>KEV catalog + EPSS scores<br/>validated · warn-only"]
-        Analysis["analysis<br/>LLM analyst brief<br/>Claude primary · 5 providers swappable<br/>any 2 side-by-side"]
+        Analysis["analysis<br/>LLM analyst brief<br/>Claude in production<br/>5 providers swappable"]
         Analyst["analyst<br/>threat-data analyst · make ask<br/>one guarded read-only query<br/>run by the operator, not the cron"]
     end
 
@@ -99,7 +99,7 @@ Python 3.12, managed by `uv` (lockfile is authoritative). Five subpackages:
 - `core/` — config (`pydantic-settings`), logging, Neon connection helpers.
 - `ingestion/` — `extract` (OTX SDK) → `transform` (pandas) → `load` (idempotent `INSERT … ON CONFLICT` upsert into Neon's `raw` schema). Watermark lives in `pipeline.state.modified_since`.
 - `enrichment/` — CISA KEV and FIRST EPSS for the corpus's CVE indicators, upserted into `raw.kev_vulnerabilities` / `raw.epss_scores`. Every download is HTTPS-only, size-capped, time-boxed and retried at most three times; every response is validated whole (strict types, CVE-id patterns, counts) or dropped. A feed that is down or invalid keeps its stored snapshot, and the step exits 0.
-- `analysis/` — LLM analyst brief. Reads from `marts`, prompts the configured **primary** and **secondary** providers (Claude · Grok · GPT · Gemini · local Ollama), writes a side-by-side markdown page consumed by Evidence.
+- `analysis/` — LLM analyst brief. Reads from `marts`, sends the same prompt to each configured provider (Claude · Grok · GPT · Gemini · local Ollama), and writes one markdown page for Evidence, with a block per provider, one below the other.
 - `analyst/` — the threat-data analyst, the operator's command line (`make ask`, `make analyst-eval`, `make analyst-check`), not part of the weekly run. A plain-English question goes to Grok for one SQL query; a guard parses it with sqlglot and allows one query over the 11 marts, with allow-listed syntax, functions and casts; the runner executes the guard's own rendering, never the model's text, in a `READ ONLY` transaction as `analyst_login`; Grok then explains the rows. An eval runs 30 gold questions with hand-checked SQL and scores each answer by comparing query results, with tokens and dollars per call.
 
 The analyst brief is provider-agnostic by design: `ANALYSIS_PROVIDERS`, a comma-separated list, picks the models behind the brief, and each one listed renders its own block from the same input. Production runs Claude only. When the list is empty, the older `ANALYSIS_PRIMARY_PROVIDER` / `ANALYSIS_SECONDARY_PROVIDER` pair is used, and both default to `local` (Ollama), so dev/CI runs without any cloud API keys.
@@ -108,14 +108,14 @@ The analyst brief is provider-agnostic by design: `ANALYSIS_PROVIDERS`, a comma-
 
 Serverless Postgres (Postgres 17) reached through the pgbouncer-pooled endpoint. Three schemas:
 
-- `raw` — landing zone for OTX records. One row per pulse / indicator / reference, with `loaded_at` timestamps. Idempotent upsert key.
+- `raw` — landing zone: one row per OTX pulse and indicator (a pulse's references are a column on it), plus the KEV and EPSS rows `enrichment/` loads. Every load is an idempotent upsert.
 - `marts` — dbt's output: dimensional and aggregate tables consumed by Evidence and Grafana.
-- `pipeline` — operational tables: `pipeline.state` (watermarks, last-success timestamps) and `pipeline.runs` (one row per stage per run with status, row counts, dbt test outcomes).
+- `pipeline` — operational tables: `pipeline.state` (the OTX watermark), `pipeline.runs` (one row per run, opened by ingest: status, row counts, dbt test outcomes) and `pipeline.brief_evals` (the brief's grounding scores).
 
 Three database roles:
 
 - The application role has full DDL/DML on `raw`, `marts`, `pipeline`.
-- `grafana_ro` is read-only and scoped to `marts` + `pipeline.runs`. Grafana Cloud connects only with this role.
+- `grafana_ro` is read-only and scoped to `marts`, `pipeline.runs` and `pipeline.brief_evals`. Grafana Cloud connects only through its one login, `grafana_login`, also made by hand.
 - `analyst_ro` is the threat-data analyst's read-only role, NOLOGIN: SELECT on the 11 mart models only, through dbt `+grants`, and no USAGE on `raw` or `pipeline`. Its one login, `analyst_login`, is made by hand through psql (`sql/README.md`); the analyst's `make ask` and `make analyst-eval` connect only with it, and refuse a session that can use `raw` or `pipeline`.
 
 ### Transformation — dbt Core (`transform/`)
@@ -153,7 +153,7 @@ Grafana Cloud free tier. Two artifacts checked into git:
 - `dashboard.json` — the operational dashboard (8 panels: run health over time, ingestion volume and drift, freshness (pipeline and intel), dbt test results over time, data-quality trends, analyst-brief grounding, vulnerability-feed age).
 - `alerts.yaml` — 6 alert rules (run failure, stale data, dbt test regression, ingest row-count drop, analyst-brief grounding below 90%, a vulnerability feed over 15 days stale), eval interval 900s.
 
-The Grafana datasource is the `grafana_ro` Neon role. The dashboard and alerts are provisioned via the Grafana HTTP API at install time — no UI-edited state. A `<NEON_RO_UID>` placeholder in `alerts.yaml` is substituted at provisioning time from the datasource API response.
+The Grafana datasource logs in to Neon as `grafana_login`, a member of `grafana_ro`. The dashboard and alerts are provisioned via the Grafana HTTP API at install time — no UI-edited state. A `<NEON_RO_UID>` placeholder in `alerts.yaml` is substituted at provisioning time from the datasource API response.
 
 ## Data flow — a single weekly run
 
@@ -162,9 +162,10 @@ The Grafana datasource is the `grafana_ro` Neon role. The dashboard and alerts a
 2. make ingest
      → OTX.getall(modified_since=watermark)
      → pandas transform
-     → INSERT … ON CONFLICT into raw.{pulses, indicators, references}
-     → UPDATE pipeline.state SET modified_since = NOW()
-     → INSERT INTO pipeline.runs (stage='ingest', status='ok', rows=…)
+     → INSERT … ON CONFLICT into raw.{pulses, indicators}
+     → UPDATE pipeline.state SET modified_since = <newest pulse's modified time>
+     → pipeline.runs: one row, inserted at the start as 'running', closed as
+       'success' or 'failed' with the row counts
 3. make enrich
      → GET the CISA KEV catalog (cisa.gov, else the GitHub mirror)
      → GET FIRST EPSS scores for the corpus's CVE ids (≤ 100 per call)
@@ -176,18 +177,17 @@ The Grafana datasource is the `grafana_ro` Neon role. The dashboard and alerts a
      → UPDATE pipeline.runs SET dbt_tests_{passed,failed,skipped,warned}=… (latest row)
 5. make analysis
      → SELECT … FROM marts
-     → primary_provider.complete(prompt)  ── Claude in prod
-     → secondary_provider.complete(prompt)
-     → write reporting/pages/analyst-brief.md (side-by-side tabs)
-     → INSERT INTO pipeline.runs (stage='analysis', status='ok')
+     → send the prompt to each provider in ANALYSIS_PROVIDERS  ── Claude in prod
+     → check each brief against its input
+     → write reporting/pages/analyst-brief.md (one block per provider)
+     → INSERT INTO pipeline.brief_evals (the grounding scores)
 6. make report
-     → npm run build (Evidence reads from marts at build time)
-     → assume IAM role via OIDC
+     → npm ci && npm run sources (reads marts from Neon) && npm run build
      → aws s3 sync reporting/build/ s3://cyber-threat-pipeline-site/
      → aws cloudfront create-invalidation
-     → INSERT INTO pipeline.runs (stage='report', status='ok')
+       (with the IAM role the workflow assumed via OIDC before ingest)
 7. Grafana Cloud (out of band)
-     → queries marts + pipeline.runs through grafana_ro
+     → queries marts, pipeline.runs and pipeline.brief_evals through grafana_ro
      → evaluates alert rules every 900s
 ```
 
@@ -198,7 +198,7 @@ Any stage failure writes a `failed` row to `pipeline.runs` and trips the `ctp-ru
 | Boundary | Mechanism |
 |---|---|
 | GitHub Actions → AWS | OIDC-assumed IAM role; trust policy pins `sub` to `repo:<owner>/<repo>:ref:refs/heads/main` and `…:environment:production`. No static keys. |
-| Grafana Cloud → Neon | `grafana_ro` role; read-only, scoped to `marts` + `pipeline.runs`. |
+| Grafana Cloud → Neon | `grafana_ro` role; read-only, scoped to `marts`, `pipeline.runs` and `pipeline.brief_evals`. |
 | Evidence build → Neon | Build-time queries via the application role; static output bakes results into HTML, no live DB connection from the published site. |
 | Enrichment → CISA / FIRST | HTTPS GET only, no credentials sent; the `pipeline.yml` step blanks the AWS credentials in its environment. Responses are size-capped and validated whole before anything is written. |
 | LLM providers → Neon (the brief) | Providers never see the database — the brief's analysis step fetches data first, then sends a synthesized prompt. |
