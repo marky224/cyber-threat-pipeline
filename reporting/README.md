@@ -107,7 +107,7 @@ enforced by `.gitignore`.
 + CloudFront:
 
 ```bash
-cd reporting && npm ci && npm run build
+(cd reporting && npm ci && npm run sources && npm run build)
 aws s3 sync reporting/build/ "s3://$REPORT_BUCKET/" --delete
 aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" --paths "/*"
 ```
