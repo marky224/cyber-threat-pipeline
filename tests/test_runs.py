@@ -337,14 +337,24 @@ def _run_failure_alert_count(conn: psycopg.Connection) -> int:
 def test_record_failure_turns_a_closed_success_into_failed(pg_conn: psycopg.Connection) -> None:
     from cyber_threat_pipeline.core.runs import record_failure
 
-    with run(pg_conn, trigger="local", git_sha=None) as handle:
-        run_id = handle.id
-    _, _, duration = _status(pg_conn, run_id)
+    # An hour-old run that took 90 seconds, so a rewritten end time or duration shows.
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO pipeline.runs (status, trigger, started_at, finished_at, duration_seconds) "
+            "VALUES ('success', 'local', now() - interval '1 hour', "
+            "now() - interval '1 hour' + interval '90 seconds', 90) RETURNING id, finished_at;"
+        )
+        row = cur.fetchone()
+    assert row is not None
+    run_id, finished_at = row
     assert _run_failure_alert_count(pg_conn) == 0
 
     assert record_failure(pg_conn, run_id=run_id, error_message="x" * 5000) is True
 
-    assert _status(pg_conn, run_id) == ("failed", "x" * 2048, duration)
+    assert _status(pg_conn, run_id) == ("failed", "x" * 2048, 90)
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT finished_at FROM pipeline.runs WHERE id = %s;", (run_id,))
+        assert cur.fetchone() == (finished_at,)
     assert _run_failure_alert_count(pg_conn) == 1
 
 
@@ -404,5 +414,6 @@ def test_weekly_workflow_marks_the_run_failed_only_after_ingest_succeeded() -> N
     assert steps[-1].startswith("Mark the run failed\n")
     assert "if: ${{ (failure() || cancelled()) && steps.ingest.outcome == 'success' }}" in steps[-1]
     assert "run: make record-failure" in steps[-1]
+    assert "NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}" in steps[-1]
     [ingest] = [s for s in steps if "run: make ingest" in s]
     assert "\n        id: ingest\n" in ingest

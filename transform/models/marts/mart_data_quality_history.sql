@@ -7,8 +7,9 @@
     )
 }}
 
--- One row per successful run, appended from the one-row mart_data_quality
--- snapshot on every build. full_refresh=false: --full-refresh never wipes it.
+-- One row per run that dbt built, appended from the one-row mart_data_quality
+-- snapshot on every build and kept even if a later step fails.
+-- full_refresh=false: --full-refresh never wipes it.
 select
     run_id,
     started_at,
