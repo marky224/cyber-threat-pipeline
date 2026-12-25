@@ -31,6 +31,14 @@ overlap with `ts-node`'s). `--force` resolves them; the resulting tree works
 and is captured in `package-lock.json` for reproducible CI installs (`npm ci`).
 `.npmrc` keeps `engine-strict=true` so `nvm use` actually matters.
 
+Never run the dev server with `--host`, which opens it to your network: Vite's
+dev server isn't built for untrusted clients. `npm run dev` listens on localhost
+only.
+
+Evidence v40 pins Vite 5. `package.json` overrides it to the patched Vite 6, and
+`vite.config.js` makes Evidence build on it. After an Evidence upgrade, check
+whether both are still needed.
+
 For a hermetic dry-run against a throwaway database (no Neon needed), see
 the phase 05 build handoff (private) — docker postgres + `sql/`
 DDL + `scripts.seed_fixture_corpus` + `make -C transform build` gives you a
