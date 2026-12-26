@@ -324,7 +324,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "Data-quality trends",
-      "description": "Indicator-corpus shape over time, one point per successful run from marts.mart_data_quality_history. Sudden jumps in orphan_indicators are a data-shape warning; sharp drops in pct_active signal a re-classification.",
+      "description": "Indicator-corpus shape over time, one point per run that dbt built, from marts.mart_data_quality_history. Sudden jumps in orphan_indicators are a data-shape warning; sharp drops in pct_active signal a re-classification.",
       "datasource": { "type": "postgres", "uid": "${DS_NEON_RO}" },
       "gridPos": { "x": 12, "y": 21, "w": 12, "h": 9 },
       "fieldConfig": {

@@ -65,7 +65,7 @@ Every Monday at 13:23 UTC, [`.github/workflows/pipeline.yml`](.github/workflows/
 3. **Transform** (`make transform`) — the isolated dbt env builds 11 marts (staging → intermediate → marts), runs schema + data tests, captures the result for the audit row.
 4. **Analyse** (`make analysis`) — each LLM provider listed in `ANALYSIS_PROVIDERS` renders the same prompt against the current marts; output replaces `reporting/pages/analyst-brief.md` (gitignored, regenerated each run). Production runs Claude only (`ANALYSIS_PROVIDERS=claude`); adding Grok / GPT / Gemini / local Ollama to that comma-separated list renders them side by side with no code change. Grounding checks then score every brief against its own input (numbers, CVE and pulse ids, quoted names, trend claims with no baseline): the page shows "Grounding: N/M facts verified", the score lands in `pipeline.brief_evals`, and a Grafana alert fires below 90%. The checks warn; they never block the publish.
 5. **Publish** (`make report`) — Evidence builds the static site, syncs to S3 under the GitHub-OIDC deploy role, invalidates CloudFront.
-6. **Audit** — each stage writes a row to `pipeline.runs` with status, row counts, and dbt test outcomes. Grafana reads this table through the read-only `grafana_ro` role; a failure trips the `ctp-run-failure` alert.
+6. **Audit** — ingest opens one `pipeline.runs` row per run with its status and row counts, and the dbt test outcomes are added to it. If a later step fails, the row is marked failed (`make record-failure`). Grafana reads this table through the read-only `grafana_ro` role; a failure trips the `ctp-run-failure` alert.
 
 Every stage is reproducible locally with the same `make` target — local dev and the weekly cron invoke identical commands.
 

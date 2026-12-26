@@ -45,7 +45,7 @@ models:
         tests: [not_null]
 
   - name: mart_data_quality_history
-    description: One row per successful run; mart_data_quality stays the one-row latest snapshot.
+    description: One row per run that dbt built, kept even if a later step fails; mart_data_quality stays the one-row latest snapshot.
     columns:
       - name: run_id
         tests: [not_null, unique]

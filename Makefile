@@ -34,6 +34,7 @@ help:
 	@echo "    enrich          [ready]   CISA KEV + FIRST EPSS → Neon raw schema (warn-only)"
 	@echo "    transform       [phase 3] dbt build (isolated transform/ env)"
 	@echo "    record-dbt      [phase 7] dbt test counts → latest pipeline.runs row"
+	@echo "    record-failure  [ready]   mark the latest pipeline.runs row failed (the weekly run, after a later step fails)"
 	@echo "    analysis        [phase 4] LLM analyst brief (Claude in production)"
 	@echo "    report          [phase 5] build Evidence site + deploy to S3/CloudFront"
 	@echo "    all             ingest → enrich → transform → record-dbt → analysis → report"
@@ -113,6 +114,15 @@ transform:
 record-dbt:
 	@: "$${NEON_DATABASE_URL:?NEON_DATABASE_URL is required}"
 	uv run python -m cyber_threat_pipeline.core.runs
+
+# Mark the latest pipeline.runs row failed, so Grafana's run-failure alert sees
+# a failure after ingest (ingest itself opens and closes the row). pipeline.yml
+# runs it when a later step fails; it is not part of `make all`. Reads
+# NEON_DATABASE_URL and, optionally, RUN_URL from the environment (not .env).
+.PHONY: record-failure
+record-failure:
+	@: "$${NEON_DATABASE_URL:?NEON_DATABASE_URL is required}"
+	uv run python -m cyber_threat_pipeline.core.runs record-failure
 
 # [phase 4] Analyst brief — spec: phase 04
 # Reads NEON_DATABASE_URL and the key of each provider ANALYSIS_PROVIDERS names

@@ -101,6 +101,7 @@ jobs:
       # at start, advances pipeline_state watermark on load success.
       # -------------------------------------------------------------------
       - name: Ingest (OTX → Neon)
+        id: ingest
         env:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           OTX_API_KEY: ${{ secrets.OTX_API_KEY }}
@@ -257,3 +258,19 @@ jobs:
           REPORT_BUCKET: ${{ secrets.REPORT_BUCKET }}
           CLOUDFRONT_DISTRIBUTION_ID: ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}
         run: make report
+
+      # -------------------------------------------------------------------
+      # Mark the run failed when a step after ingest failed
+      # Ingest opens this run's pipeline.runs row and closes it as 'success',
+      # so without this step a dbt, brief or publish failure looks healthy in
+      # Grafana (ctp-run-failure, ctp-freshness-8d). Runs only if ingest
+      # succeeded: otherwise ingest marked its own row, or there is no row and
+      # the latest one belongs to an earlier run. cancelled() covers the job's
+      # timeout. The enrich step is continue-on-error, so it never lands here.
+      # -------------------------------------------------------------------
+      - name: Mark the run failed
+        if: ${{ (failure() || cancelled()) && steps.ingest.outcome == 'success' }}
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: make record-failure

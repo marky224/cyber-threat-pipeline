@@ -34,8 +34,9 @@ groups:
           summary: Last successful pipeline run was over 8 days ago — weekly SLA breached.
           description: |
             hours_since_last_success exceeded 192 (8 days). The weekly cron either
-            failed to run, failed during ingestion, or is otherwise stuck. Check
-            pipeline.runs and the latest GitHub Actions pipeline.yml run.
+            failed to run, failed during ingestion or a later step, or is
+            otherwise stuck. Check pipeline.runs and the latest GitHub Actions
+            pipeline.yml run.
           runbook_url: https://github.com/marky224/cyber-threat-pipeline/blob/main/monitoring/README.md
         data:
           - refId: A
@@ -76,9 +77,9 @@ groups:
           summary: One or more pipeline runs failed or were orphaned in the last 24 hours.
           description: |
             pipeline.runs.status IN ('failed','orphaned') is non-empty for runs
-            started in the last 24h. Single failures don't break the 8-day SLA
-            (that's ctp-freshness-8d) but warrant investigation. Check the run
-            audit row + the matching GitHub Actions workflow log.
+            started in the last 24h. After one failed weekly run there is about a
+            day to re-run it before ctp-freshness-8d fires. Check the run audit
+            row + the matching GitHub Actions workflow log.
           runbook_url: https://github.com/marky224/cyber-threat-pipeline/blob/main/monitoring/README.md
         data:
           - refId: A
