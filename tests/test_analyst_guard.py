@@ -335,6 +335,19 @@ def test_search_path_and_cte_tricks_are_refused(sql: str, reason: str) -> None:
     assert _reason(sql) == reason
 
 
+@pytest.mark.parametrize("name", ["arg_min", "min_by", "argmin"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param("tag, 1", id="two-arguments"),
+        pytest.param("distinct from pg_shadow values (1)", id="distinct-from"),
+    ],
+)
+def test_arg_min_is_refused_by_the_allow_list(name: str, arguments: str) -> None:
+    sql = f"select {name}({arguments}) from marts.mart_threat_tags"
+    assert _reason(sql) == "function not allowed: ArgMin"
+
+
 # --- rules 4-6: functions, casts, strings ---------------------------------------
 
 
@@ -1527,6 +1540,11 @@ def test_comma_after_a_limit_count_is_refused(sql: str) -> None:
             "select (select 1 limit 1), 2",
             f"SELECT (SELECT 1 LIMIT 1), 2 {_CAPPED}",
             id="after-a-scalar-subquery",
+        ),
+        pytest.param(
+            "select (select 1 limit array[1 as][1]), 2",
+            f"SELECT (SELECT 1 LIMIT (ARRAY[1])[1]), 2 {_CAPPED}",
+            id="after-a-scalar-subquery-with-a-dangling-as",
         ),
         pytest.param(
             "select * from (select tag from marts.mart_threat_tags limit 1) a, "
