@@ -56,6 +56,9 @@ The rules, in order:
    A number must be plain decimal, read from the text's tokens: Postgres 16 and
    later read ``0x1F``, ``0o17`` and ``1_000`` as numbers and 15 rejects them,
    as both reject ``2days``, while sqlglot writes ``0o17`` as ``0 AS o17``.
+   An empty JSON key (``j -> ''``, ``j ->> ''``, or one in json_extract_path)
+   is refused: sqlglot drops it as it writes, so ``j -> ''`` would return
+   ``j`` itself.
 5. A typed function must be on ``_FUNCTIONS``, and an ``Anonymous`` one's
    lower-cased name on ``_FUNCTION_NAMES``. A schema-qualified function call is
    refused. A function in FROM is checked here, as a function. The names in
@@ -637,7 +640,7 @@ def _check_queries(tree: exp.Expr) -> None:
 
 
 def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
-    """Rules 4-6 (node classes, strings, functions, units and casts) and rule 9's to_char format."""
+    """Rules 4-6 on the tree's nodes, and rule 9's to_char format."""
     nodes = list(tree.walk())
     if any(isinstance(node, _ESCAPE_STRINGS) for node in nodes):
         raise _Refused("escape strings are not allowed")
@@ -657,6 +660,8 @@ def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
             and not _PLAIN_WORD.fullmatch(node.this.name)
         ):
             raise _Refused("date_part or extract unit must be one plain word")
+        if isinstance(node, exp.JSONPathKey) and node.this == "":
+            raise _Refused("rendering drops an empty JSON key")
         if isinstance(node, exp.DataTypeParam) and (
             node.args.get("expression") is not None or not _integer_modifier(node.this)
         ):

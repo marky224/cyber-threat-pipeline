@@ -1725,6 +1725,35 @@ def test_quoted_or_parenthesized_integer_modifier_is_accepted(modifier: str) -> 
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # Postgres reads the value under the empty key; sqlglot drops the operator.
+        pytest.param("""select '{"":1}'::jsonb -> ''""", id="arrow"),
+        pytest.param("""select '{"":1}'::jsonb ->> ''""", id="double-arrow"),
+        pytest.param("""select '{"":1}'::json ->> ''""", id="json"),
+        pytest.param("select tlp_distribution -> '' from marts.mart_data_quality", id="column"),
+        pytest.param("""select '{"a":{"":1}}'::jsonb -> 'a' ->> ''""", id="after-a-key"),
+        pytest.param("""select '{"":{"a":1}}'::jsonb -> '' ->> 'a'""", id="before-a-key"),
+        # The same arrows, as functions: the path loses its empty key.
+        pytest.param(
+            """select json_extract_path('{"a":{"":1}}'::json, 'a', '')""", id="json_extract_path"
+        ),
+    ],
+)
+def test_empty_json_key_that_the_rendering_drops_is_refused(sql: str) -> None:
+    assert _reason(sql) == "rendering drops an empty JSON key"
+
+
+@pytest.mark.parametrize("key", ["'a'", "' '", "0", "('')", "''::text"])
+def test_json_key_that_the_rendering_keeps_is_accepted(key: str) -> None:
+    rendering = _accepted(f"select tlp_distribution -> {key} from marts.mart_data_quality").sql
+    written = "CAST('' AS TEXT)" if key == "''::text" else key
+    assert (
+        rendering == f"SELECT tlp_distribution -> {written} FROM marts.mart_data_quality {_CAPPED}"
+    )
+
+
+@pytest.mark.parametrize(
     ("sql", "number"),
     [
         # Postgres 16 and later read these as numbers and 15 rejects them, while
