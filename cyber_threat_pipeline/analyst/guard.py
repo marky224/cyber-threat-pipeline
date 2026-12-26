@@ -54,7 +54,13 @@ The rules, in order:
    as both reject ``2days``, while sqlglot writes ``0o17`` as ``0 AS o17``.
 5. A typed function must be on ``_FUNCTIONS``, and an ``Anonymous`` one's
    lower-cased name on ``_FUNCTION_NAMES``. A schema-qualified function call is
-   refused. A function in FROM is checked here, as a function. A call may have
+   refused. A function in FROM is checked here, as a function. The names in
+   ``_ROLE_NAMES`` are functions that Postgres calls with no parentheses, and
+   each returns the login's role; sqlglot reads some of them as a column, and
+   any of them in FROM as a table, so a CTE named ``"user"`` would let ``from
+   user`` through. Unquoted, they are refused in the text's tokens wherever they
+   aren't a name: a column's label (``1 as user``) or the word after a dot
+   (``t.user``). A quoted ``"user"`` is always a name. A call may have
    no more arguments than Postgres takes (``_MAX_ARGUMENTS``), counted on the
    text's tokens: sqlglot 30.40.0 drops surplus ones as it parses, so the tree
    doesn't have them. The rendering would be another query than the model's,
@@ -355,6 +361,10 @@ _FUNCTION_NAMES: frozenset[str] = frozenset(
         "jsonb_typeof",
     }
 )
+
+# Functions Postgres calls with no parentheses that return the login's role
+# (system_user, from Postgres 16 on, with how it logged in). All are reserved words.
+_ROLE_NAMES = frozenset({"user", "current_role", "current_user", "session_user", "system_user"})
 
 # The most arguments Postgres takes for each function, by the name as written.
 # coalesce, concat, greatest, least, unnest, json_extract_path, rank and
@@ -698,10 +708,21 @@ def _check_written(text: str, tree: exp.Expr) -> None:
         for alias in tree.find_all(exp.TableAlias)
         if alias.this is not None and alias.args.get("columns")
     }
+    labels = {
+        name.meta.get("start")
+        for name in tree.find_all(exp.Identifier)
+        if isinstance(name.parent, exp.Alias) and name.arg_key == "alias"
+    }
     for i, token in enumerate(tokens):
         if token.token_type is TokenType.PIPE_GT:
             raise _Refused("the pipe operator |> is not allowed")
         written = text[token.start : token.end + 1]
+        if (
+            written.lower() in _ROLE_NAMES
+            and token.start not in labels
+            and not (i > 0 and tokens[i - 1].token_type is TokenType.DOT)
+        ):
+            raise _Refused(f"function not allowed: {written.lower()}")
         if _INTEGER.match(written):
             # 0o17 is two tokens, 0 and o17: take the rest of the word too.
             written += re.split(r"\W", text[token.end + 1 :], maxsplit=1)[0]

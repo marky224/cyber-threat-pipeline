@@ -397,6 +397,99 @@ def test_schema_qualified_function_is_refused(sql: str) -> None:
     assert _reason(sql) == "schema-qualified function calls are not allowed"
 
 
+@pytest.mark.parametrize(
+    ("sql", "name"),
+    [
+        pytest.param("select tag, user from marts.mart_threat_tags", "user", id="user"),
+        pytest.param("select current_role", "current_role", id="current_role"),
+        # A function from Postgres 16 on.
+        pytest.param("select system_user", "system_user", id="system_user"),
+        pytest.param("select USER", "user", id="upper-case"),
+        pytest.param("select 1 where user = 'a'", "user", id="in-where"),
+        # The label is a name; ORDER BY's user is the function, not the label.
+        pytest.param(
+            "select tag as user from marts.mart_threat_tags order by user",
+            "user",
+            id="order-by-a-label",
+        ),
+        pytest.param(
+            "select count(*) over (partition by current_role) from marts.mart_threat_tags",
+            "current_role",
+            id="in-a-window",
+        ),
+        pytest.param(
+            "with c as (select (select array[user]) as a) select a from c", "user", id="nested"
+        ),
+        pytest.param("select user::text", "user", id="before-a-cast"),
+        pytest.param("select coalesce(all user)", "user", id="after-an-all-sqlglot-drops"),
+        # Postgres's error names the role: unit "analyst_login" not recognized.
+        pytest.param("select date_part(user, now())", "user", id="as-a-date_part-unit"),
+        # sqlglot writes this one as the string 'USER'.
+        pytest.param("select date_trunc(user, now())", "user", id="as-a-date_trunc-unit"),
+        # The row cap replaces this count.
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit length(user)",
+            "user",
+            id="in-a-replaced-limit",
+        ),
+        # An unquoted name in FROM is the function too, not the CTE.
+        pytest.param('with "user" as (select 1) select * from user', "user", id="in-from"),
+        pytest.param(
+            'with "current_user" as (select 1) select * from current_user',
+            "current_user",
+            id="current_user-in-from",
+        ),
+        pytest.param(
+            'with "session_user" as (select 1) select * from session_user',
+            "session_user",
+            id="session_user-in-from",
+        ),
+    ],
+)
+def test_login_role_name_is_refused(sql: str, name: str) -> None:
+    assert _reason(sql) == f"function not allowed: {name}"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        pytest.param('select 1 as "user"', 'SELECT 1 AS "user"', id="quoted-label"),
+        pytest.param(
+            'select "user" from (select 1 as "user") t',
+            'SELECT "user" FROM (SELECT 1 AS "user") AS t',
+            id="quoted-column",
+        ),
+        pytest.param(
+            'select t.user, t.current_role, t.system_user from (select 1 as "user") t',
+            'SELECT t.user, t.current_role, t.system_user FROM (SELECT 1 AS "user") AS t',
+            id="qualified-columns",
+        ),
+        pytest.param(
+            'with "user" as (select 1 as a) select a from "user"',
+            'WITH "user" AS (SELECT 1 AS a) SELECT a FROM "user"',
+            id="quoted-cte",
+        ),
+        pytest.param(
+            "select 1 as user, 2 as current_user",
+            "SELECT 1 AS user, 2 AS current_user",
+            id="labels",
+        ),
+        pytest.param("select 1 user", "SELECT 1 AS user", id="label-without-as"),
+        pytest.param(
+            "select 'user', $$user$$ /* user */", "SELECT 'user', 'user'", id="string-and-comment"
+        ),
+        # Postgres folds only ASCII letters, so a long s makes another name.
+        pytest.param(
+            'select u\u017fer from (select 1 as "u\u017fer") t',
+            'SELECT u\u017fer FROM (SELECT 1 AS "u\u017fer") AS t',
+            id="long-s",
+        ),
+    ],
+)
+def test_login_role_word_that_is_a_name_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == f"{rendering} {_CAPPED}"
+
+
 def test_function_in_from_is_refused_with_a_function_reason() -> None:
     assert _reason("select * from pg_ls_dir('.')") == "function not allowed: pg_ls_dir"
 
