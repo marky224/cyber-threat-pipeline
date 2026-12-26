@@ -1542,6 +1542,93 @@ def test_comma_after_a_closed_limit_is_accepted(sql: str, rendering: str) -> Non
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # In array(...) sqlglot drops the comma and what follows it.
+        pytest.param(
+            "select array(select 1 offset 1, information_schema.tables) from marts.mart_threat_tags",
+            id="offset-in-array",
+        ),
+        pytest.param(
+            "select array(select 1 offset 1, (select 1 from pg_shadow) fetch first 1 rows only)",
+            id="offset-and-fetch-in-array",
+        ),
+        pytest.param(
+            "select array(select 1 fetch first 1 rows only, pg_shadow)", id="fetch-in-array"
+        ),
+        pytest.param(
+            "select array(table marts.mart_threat_tags offset 1 rows, pg_shadow)",
+            id="offset-rows-after-table-in-array",
+        ),
+        pytest.param(
+            "select array(select 1 offset coalesce(1, 2), 3)", id="after-a-call-in-the-count"
+        ),
+        pytest.param(
+            "select array(select 1 offset array[1 as][1], 2)", id="after-a-dangling-as-in-the-count"
+        ),
+        # sqlglot reads the quoted name, and an ALL before the query, as the same array.
+        pytest.param('select "array"(select 1 offset 1, pg_shadow)', id="in-a-quoted-array"),
+        pytest.param("select array(all select 1 offset 1, pg_shadow)", id="after-all-in-array"),
+        # In in (...) it keeps the comma, which Postgres rejects.
+        pytest.param("select 1 where 1 in (select 1 offset 1, 2)", id="offset-in-in"),
+        pytest.param(
+            "select 1 where 1 not in (select 1 offset 1, pg_shadow)", id="offset-in-not-in"
+        ),
+        pytest.param("select 1 where 1 in (select 1 fetch first 1 rows only, 2)", id="fetch-in-in"),
+        pytest.param(
+            "with c as (select 1 where 1 in (select 1 offset 1, 2)) select * from c",
+            id="offset-in-in-in-a-cte",
+        ),
+    ],
+)
+def test_comma_after_an_offset_or_fetch_count_in_array_or_in_is_refused(sql: str) -> None:
+    assert _reason(sql) == "comma after an OFFSET or FETCH count"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        # At a query's own level sqlglot reads the comma as a join.
+        pytest.param(
+            "select 1 offset 1, marts.mart_threat_tags",
+            f"SELECT 1, marts.mart_threat_tags {_CAPPED} OFFSET 1",
+            id="own-level-offset",
+        ),
+        pytest.param(
+            "select 1 fetch first 1 rows only, marts.mart_threat_tags",
+            "SELECT 1, marts.mart_threat_tags FETCH FIRST 1 ROWS ONLY",
+            id="own-level-fetch",
+        ),
+        pytest.param(
+            "select array(select 1 from (select 1 offset 1, marts.mart_threat_tags) s)",
+            "SELECT ARRAY(SELECT 1 FROM (SELECT 1, marts.mart_threat_tags OFFSET 1) AS s) "
+            f"{_CAPPED}",
+            id="own-level-of-a-subquery-in-array",
+        ),
+        # A comma inside the count, or after the parenthesis that holds it, isn't the count's.
+        pytest.param(
+            "select array(select 1 offset coalesce(0, 1)), 2",
+            f"SELECT ARRAY(SELECT 1 OFFSET COALESCE(0, 1)), 2 {_CAPPED}",
+            id="in-the-count-and-after-array",
+        ),
+        pytest.param(
+            "select 1 where 1 in ((select 1 offset 0), 2)",
+            f"SELECT 1 WHERE 1 IN ((SELECT 1 OFFSET 0), 2) {_CAPPED}",
+            id="after-a-scalar-subquery-in-in",
+        ),
+        pytest.param(
+            'select 1 in (select t.offset from (select 1 as "offset", 2 as fetch) t), 2',
+            'SELECT 1 IN (SELECT t.offset FROM (SELECT 1 AS "offset", 2 AS fetch) AS t), 2 '
+            f"{_CAPPED}",
+            id="offset-and-fetch-as-names",
+        ),
+    ],
+)
+def test_comma_that_follows_no_count_in_array_or_in_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
     ("sql", "rendering"),
     [
         # A VALUES list takes ORDER BY, LIMIT, OFFSET and FETCH FIRST, and a clause

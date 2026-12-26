@@ -41,8 +41,12 @@ The rules, in order:
    (``values ('a'), where ('b')`` becomes ``VALUES ('a') WHERE ('b')``, and
    ``values ('a'), ('b') fetch`` returns one row). So is a comma after a
    LIMIT's count, at the LIMIT's own depth: Postgres rejects ``limit 1, 2``,
-   and sqlglot runs a query's as ``LIMIT 2 OFFSET 1``. That one is checked
-   after rule 8, so a reason the rendering gives comes first.
+   and sqlglot runs a query's as ``LIMIT 2 OFFSET 1``. So is a comma after an
+   OFFSET or FETCH count directly inside ``array(...)`` or ``in (...)``, which
+   Postgres rejects too: in an array sqlglot drops the comma and what follows it,
+   a table's name included. At a query's own level sqlglot reads that comma as a
+   join, whose tables rule 7 checks. Both are checked after rule 8, so a reason
+   the rendering gives comes first.
    The pipe operator ``|>`` is refused: Postgres has none, and sqlglot folds
    the query before it into a CTE and drops what the pipe's SELECT reads.
 4. Every node's class must be on an allow-list, so writes, DDL, SELECT INTO,
@@ -578,7 +582,7 @@ def check(text: str) -> Checked | Refusal:
         rendering = _render(tree, tables)
         _check_stable(rendering)
         _check_literals(text, rendering)
-        _check_limit_commas(text)
+        _check_count_commas(text)
         _check_interval_strings(text, tree)
     except _Refused as refused:
         return Refusal(str(refused))
@@ -794,26 +798,35 @@ def _check_clause_words(kinds: list[TokenType]) -> None:
         raise _Refused("LIMIT, OFFSET or FETCH without a count")
 
 
-def _check_limit_commas(text: str) -> None:
-    """Rule 3, checked after rule 8: no comma after a LIMIT's count.
+def _check_count_commas(text: str) -> None:
+    """Rule 3, checked after rule 8: no comma after a count where Postgres takes none.
 
-    Postgres rejects LIMIT a, b, and sqlglot runs a query's as LIMIT b OFFSET a. It
-    runs after the rendering's checks, so a reason they give comes first.
+    After a LIMIT's anywhere: sqlglot runs a query's LIMIT a, b as LIMIT b OFFSET a.
+    After an OFFSET's or FETCH's directly inside array(...) or in (...): in
+    array(select 1 offset 1, t) sqlglot drops the comma and t. It runs after the
+    rendering's checks, so a reason they give comes first.
     """
     tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
-    # For each open parenthesis or bracket, whether a LIMIT has come at its depth: a
-    # comma there, before it closes, follows the LIMIT's count. How STRAIGHT_JOIN
-    # reads doesn't matter here, so the tree isn't walked for it.
-    limits = [False]
-    for kind in _clause_kinds(tokens, straight_joins=False):
+    # For each open parenthesis or bracket, whether it is an ARRAY's or an IN's, and
+    # the count that has come at its depth: a comma there, before it closes, follows
+    # that count. How STRAIGHT_JOIN reads doesn't matter here, so the tree isn't
+    # walked for it.
+    calls = [False]
+    counts: list[str | None] = [None]
+    for i, kind in enumerate(_clause_kinds(tokens, straight_joins=False)):
         if kind in _OPENING:
-            limits.append(False)
+            # sqlglot reads a quoted "array" as ARRAY too.
+            calls.append(i > 0 and _read(tokens[i - 1]) in ("array", "in"))
+            counts.append(None)
         elif kind in _CLOSING:
-            limits.pop()
+            calls.pop()
+            counts.pop()
         elif kind is TokenType.LIMIT:
-            limits[-1] = True
-        elif kind is TokenType.COMMA and limits[-1]:
-            raise _Refused("comma after a LIMIT count")
+            counts[-1] = "a LIMIT"
+        elif kind in _COUNTED and calls[-1] and counts[-1] is None:
+            counts[-1] = "an OFFSET or FETCH"
+        elif kind is TokenType.COMMA and counts[-1] is not None:
+            raise _Refused(f"comma after {counts[-1]} count")
 
 
 def _has_straight_join(tree: exp.Expr) -> bool:
