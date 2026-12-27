@@ -2027,6 +2027,44 @@ def test_comma_that_follows_no_count_in_array_or_in_is_accepted(sql: str, render
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot writes an array that starts with a query as ARRAY(query): {1}, not {1,2}.
+        pytest.param("select array[(select 1), 2]", id="more-elements"),
+        pytest.param("select array[(select 1), (select 2)]", id="two-queries"),
+        # And {} for {NULL}, or every row where Postgres takes one.
+        pytest.param(
+            "select array[(select tag from marts.mart_threat_tags where false)]", id="one-element"
+        ),
+        pytest.param("select array[[(select 1), 2]]", id="nested-brackets"),
+        pytest.param("select array[(select 1 union select 2)]", id="a-union"),
+        pytest.param("select 1 offset (array[(select 1), 2])[1]", id="in-an-offset"),
+        # After array(query) Postgres takes nothing; sqlglot drops it.
+        pytest.param("select array(select 1 where true, pg_shadow)", id="after-where"),
+        pytest.param("select array((select 1), pg_shadow)", id="after-a-parenthesis"),
+        pytest.param('select "array"((select 1), 2)', id="in-a-quoted-array"),
+    ],
+)
+def test_array_that_starts_with_a_query_is_refused(sql: str) -> None:
+    assert _reason(sql) == "rendering changes an array that starts with a query"
+
+
+@pytest.mark.parametrize(
+    ("array", "rendering"),
+    [
+        pytest.param("array(select 1)", "ARRAY(SELECT 1)", id="array-of-a-query"),
+        pytest.param("array((select 1))", "ARRAY((SELECT 1))", id="array-of-a-wrapped-query"),
+        pytest.param("array[1, (select 1)]", "ARRAY[1, (SELECT 1)]", id="query-after-a-value"),
+        pytest.param(
+            "array[(select 1)::int, 2]", "ARRAY[CAST((SELECT 1) AS INT), 2]", id="cast-query"
+        ),
+    ],
+)
+def test_array_the_rendering_keeps_is_accepted(array: str, rendering: str) -> None:
+    assert _accepted(f"select {array}").sql == f"SELECT {rendering} {_CAPPED}"
+
+
+@pytest.mark.parametrize(
     ("sql", "rendering"),
     [
         # A VALUES list takes ORDER BY, LIMIT, OFFSET and FETCH FIRST, and a clause

@@ -58,7 +58,11 @@ The rules, in order:
    as both reject ``2days``, while sqlglot writes ``0o17`` as ``0 AS o17``.
    An empty JSON key (``j -> ''``, ``j ->> ''``, or one in json_extract_path)
    is refused: sqlglot drops it as it writes, so ``j -> ''`` would return
-   ``j`` itself.
+   ``j`` itself. So is an array that starts with a query, unless it is
+   ``array(query)`` with nothing after the query: sqlglot writes every one as
+   ``ARRAY(query)``, so ``array[(select 1), 2]`` would return ``{1}``, and
+   ``array[(select 1 where false)]`` ``{}`` instead of ``{NULL}``. That one is
+   checked after rule 8, like rule 3's commas.
 5. A typed function must be on ``_FUNCTIONS``, and an ``Anonymous`` one's
    lower-cased name on ``_FUNCTION_NAMES``. A schema-qualified function call is
    refused. A function in FROM is checked here, as a function. The names in
@@ -627,6 +631,7 @@ def check(text: str) -> Checked | Refusal:
         _check_stable(rendering)
         _check_literals(text, rendering)
         _check_count_commas(text)
+        _check_arrays(tree)
         _check_interval_strings(text, tree)
     except _Refused as refused:
         return Refusal(str(refused))
@@ -875,6 +880,22 @@ def _check_count_commas(text: str) -> None:
             counts[-1] = "an OFFSET or FETCH"
         elif kind is TokenType.COMMA and counts[-1] is not None:
             raise _Refused(f"comma after {counts[-1]} count")
+
+
+def _check_arrays(tree: exp.Expr) -> None:
+    """Rule 4, checked after rule 8: only ``array(query)`` starts with a query.
+
+    sqlglot writes any array whose first element is a query as ARRAY(that query).
+    """
+    for array in tree.find_all(exp.Array):
+        elements = array.expressions
+        if (
+            elements
+            and isinstance(elements[0], exp.Query)
+            # sqlglot sets value_constructor for array[one query], not for array(query).
+            and (len(elements) > 1 or array.args.get("value_constructor"))
+        ):
+            raise _Refused("rendering changes an array that starts with a query")
 
 
 def _has_straight_join(tree: exp.Expr) -> bool:
