@@ -335,6 +335,56 @@ def test_search_path_and_cte_tricks_are_refused(sql: str, reason: str) -> None:
     assert _reason(sql) == reason
 
 
+_VALUE_NAMES = [
+    "current_catalog",
+    "current_schema",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+]
+
+
+@pytest.mark.parametrize("name", _VALUE_NAMES)
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("select * from {0}", id="from"),
+        pytest.param("select d.* from marts.mart_threat_tags t cross join {0} d", id="join"),
+        pytest.param("select 1 where exists(table {0})", id="table"),
+    ],
+)
+def test_value_function_behind_a_cte_of_its_name_is_refused(query: str, name: str) -> None:
+    """Unquoted in FROM, Postgres runs the function; sqlglot reads the CTE."""
+    for written in (name, name.upper()):
+        sql = f'with "{name}" as (select 1 as a) {query.format(written)}'
+        assert _reason(sql) == f"function not allowed: {name}"
+
+
+@pytest.mark.parametrize("name", ["current_date", "current_timestamp"])
+def test_value_function_after_lateral_is_refused(name: str) -> None:
+    """The allow-list has these two, so only the FROM rule refuses them here."""
+    sql = f"select d.* from marts.mart_threat_tags t cross join lateral {name} d"
+    assert _reason(sql) == f"function not allowed: {name}"
+
+
+@pytest.mark.parametrize("name", _VALUE_NAMES)
+def test_value_function_name_that_is_a_name_is_accepted(name: str) -> None:
+    quoted = f'with "{name}" as (select 1 as a) select a from "{name}"'
+    assert _accepted(quoted).sql == (
+        f'WITH "{name}" AS (SELECT 1 AS a) SELECT a FROM "{name}" {_CAPPED}'
+    )
+    column = f"select t.{name} from (select 1 as {name}) t"
+    assert _accepted(column).sql == (f"SELECT t.{name} FROM (SELECT 1 AS {name}) AS t {_CAPPED}")
+
+
+def test_value_function_outside_from_is_accepted() -> None:
+    assert _accepted("select current_date, current_timestamp").sql == (
+        f"SELECT CURRENT_DATE, CURRENT_TIMESTAMP {_CAPPED}"
+    )
+
+
 @pytest.mark.parametrize("name", ["arg_min", "min_by", "argmin"])
 @pytest.mark.parametrize(
     "arguments",

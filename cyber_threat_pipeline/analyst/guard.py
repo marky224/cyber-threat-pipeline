@@ -109,7 +109,9 @@ The rules, in order:
    ``<name>``, with no catalog part. A CTE named like a mart is refused, and so
    is a function call where a table's schema or catalog goes
    (``floor(1).mart_top_pulses``): sqlglot reads it as an empty schema, and the
-   rendering would write ``marts`` over it.
+   rendering would write ``marts`` over it. So is an unquoted name in
+   ``_VALUE_NAMES`` in FROM (``from current_schema``), which Postgres runs as a
+   function there even where a CTE has the same quoted name.
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit
    or a limit that isn't an integer literal becomes ``ROW_CAP + 1``. FETCH
@@ -372,6 +374,21 @@ _FUNCTION_NAMES: frozenset[str] = frozenset(
 # Functions Postgres calls with no parentheses that return the login's role
 # (system_user, from Postgres 16 on, with how it logged in). All are reserved words.
 _ROLE_NAMES = frozenset({"user", "current_role", "current_user", "session_user", "system_user"})
+
+# The other functions Postgres calls with no parentheses. Outside FROM sqlglot reads
+# each as a function, for the allow-list; in FROM it reads a table's name.
+_VALUE_NAMES = frozenset(
+    {
+        "current_catalog",
+        "current_schema",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "localtime",
+        "localtimestamp",
+    }
+)
+
 
 # The most arguments Postgres takes for each function, by the name as written.
 # coalesce, concat, greatest, least, unnest, json_extract_path, rank and
@@ -963,6 +980,7 @@ def _mart_tables(tree: exp.Expr) -> list[exp.Table]:
                 raise _Refused("schema-qualified function calls are not allowed")
             continue
         if id(table) in cte_refs:
+            _check_from_name(table)
             continue
         if not (
             isinstance(table.this, exp.Identifier)
@@ -973,7 +991,16 @@ def _mart_tables(tree: exp.Expr) -> list[exp.Table]:
             name = ".".join(part.sql(dialect=_DIALECT) for part in table.parts)
             raise _Refused(f"table not allowed: {name}")
         tables.append(table)
+    for lateral in tree.find_all(exp.Lateral):
+        _check_from_name(lateral)
     return tables
+
+
+def _check_from_name(item: exp.Expr) -> None:
+    """Rule 7: no ``_VALUE_NAMES`` function in FROM (a quoted name is written with its quotes)."""
+    name = item.this.sql(dialect=_DIALECT).lower()
+    if name in _VALUE_NAMES:
+        raise _Refused(f"function not allowed: {name}")
 
 
 def _names_cte(table: exp.Table, scope: Scope) -> bool:
