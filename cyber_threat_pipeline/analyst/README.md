@@ -30,9 +30,10 @@ stage does; `ask` and the eval never open `NEON_DATABASE_URL`.
 1. **The role.** Of the pipeline's schemas, `analyst_ro` can read only the 11
    mart models: no USAGE on `raw` or `pipeline`, and no grant on the staging or
    intermediate relations dbt also builds into `marts`. Postgres's system
-   catalogs stay readable to every role, as they always are, but no query the
-   guard accepts reads them. The runner refuses a session that isn't a
-   member of `analyst_ro`, or that can use `raw` or `pipeline`.
+   catalogs stay readable to every role, as they always are; the guard checks
+   that every table an accepted query reads is one of the 11 marts. The runner
+   refuses a session that isn't a member of `analyst_ro`, or that can use `raw`
+   or `pipeline`.
 2. **The guard** (`guard.py`). One statement, and a query; only allow-listed
    syntax, functions and casts; only the 11 marts; no E'' or U&'' strings. It
    renders its own tree back to SQL with every table written `marts.<name>`
