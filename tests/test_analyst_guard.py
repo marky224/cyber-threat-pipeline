@@ -1967,6 +1967,12 @@ def test_comma_after_a_closed_limit_is_accepted(sql: str, rendering: str) -> Non
         # sqlglot reads the quoted name, and an ALL before the query, as the same array.
         pytest.param('select "array"(select 1 offset 1, pg_shadow)', id="in-a-quoted-array"),
         pytest.param("select array(all select 1 offset 1, pg_shadow)", id="after-all-in-array"),
+        pytest.param("SELECT ARRAY(SELECT 1 OFFSET 1, pg_shadow)", id="in-an-upper-case-array"),
+        # COUNT(*)'s own parentheses close before the count.
+        pytest.param(
+            "select array(select count(*) from marts.mart_threat_tags offset 1, pg_shadow)",
+            id="after-a-call-before-the-count",
+        ),
         # In in (...) it keeps the comma, which Postgres rejects.
         pytest.param("select 1 where 1 in (select 1 offset 1, 2)", id="offset-in-in"),
         pytest.param(
