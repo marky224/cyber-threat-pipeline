@@ -112,6 +112,16 @@ The rules, in order:
    rendering would write ``marts`` over it. So is an unquoted name in
    ``_VALUE_NAMES`` in FROM (``from current_schema``), which Postgres runs as a
    function there even where a CTE has the same quoted name.
+   A column qualified by the name of a function in FROM must be one of that
+   function's columns: Postgres runs any other ``g.f`` as the function call
+   ``f(g)``, with the function's value as the argument, so
+   ``select g.pg_sleep from generate_series(1, 9) g`` sleeps. Its columns are
+   those Postgres gives it (``_FROM_COLUMNS``, or one named like its alias, and
+   ``ordinality``), renamed from the first one on by its alias list. Names are
+   looked up as Postgres does, from the column's own query outwards; where the
+   guard can't tell whether the qualifier names the function, the function must
+   have the column too. The columns of a row (``unnest`` of an array of a mart's
+   rows) aren't in the query, so naming one is refused.
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit
    or a limit that isn't an integer literal becomes ``ROW_CAP + 1``. FETCH
@@ -170,10 +180,12 @@ The rules, in order:
    (``t.interval``) is no literal.
 
 Postgres reads attribute notation ``t.f`` as the function call ``f(t)``, while
-sqlglot parses it as a column, so the function allow-list doesn't see it. That
-reaches only functions that take one row argument, none of which has a side
-effect; ``t.pg_sleep`` fails as an unknown column, and the role still limits
-what any call can read.
+sqlglot parses it as a column, so the function allow-list doesn't see it. Rule 7
+closes that for a function in FROM, whose value may be a plain one that any
+one-argument function takes. For a mart, a CTE or a subquery ``t`` is a row, so
+it still reaches the functions that take one row argument, such as
+``t.pg_typeof``, none of which has a side effect; ``t.pg_sleep`` fails as an
+unknown column.
 """
 
 from __future__ import annotations
@@ -389,6 +401,18 @@ _VALUE_NAMES = frozenset(
     }
 )
 
+# The columns Postgres gives an allowed function in FROM that names its own. Any
+# other has one column, named like its alias.
+_FROM_COLUMNS: dict[str, list[str]] = {
+    "jsonb_array_elements": ["value"],
+    "jsonb_array_elements_text": ["value"],
+    "jsonb_each": ["key", "value"],
+    "jsonb_each_text": ["key", "value"],
+}
+
+# Where sqlglot keeps what a query's FROM reads. (It has "laterals" too, for a LATERAL
+# with no comma or JOIN before it, which Postgres rejects.)
+_FROM_PARTS = ("from_", "joins")
 
 # The most arguments Postgres takes for each function, by the name as written.
 # coalesce, concat, greatest, least, unnest, json_extract_path, rank and
@@ -646,7 +670,9 @@ def _inspect(tree: exp.Expr) -> tuple[list[exp.Table], tuple[str, ...]]:
     """Rules 3-7: the tables to qualify, and the functions the query calls."""
     _check_queries(tree)
     functions = _check_nodes(tree)
-    return _mart_tables(tree), functions
+    tables = _mart_tables(tree)
+    _check_function_columns(tree)
+    return tables, functions
 
 
 def _check_queries(tree: exp.Expr) -> None:
@@ -1010,6 +1036,100 @@ def _names_cte(table: exp.Table, scope: Scope) -> bool:
         and not table.catalog
         and table.name in scope.cte_sources
     )
+
+
+@dataclass(frozen=True)
+class _FromFunction:
+    """A function in FROM: its node there, and the names Postgres gives it and its columns.
+
+    ``name`` is None where the guard doesn't know it.
+    """
+
+    item: exp.Expr
+    name: str | None
+    columns: list[str]
+
+
+def _check_function_columns(tree: exp.Expr) -> None:
+    """Rule 7: a column qualified by the name of a function in FROM is one of its own."""
+    functions = [
+        _from_function(item)
+        for item in tree.find_all(exp.Table, exp.Lateral, exp.Unnest)
+        if isinstance(item if isinstance(item, exp.Unnest) else item.this, exp.Func)
+        # Its Lateral has the alias.
+        and not isinstance(item.parent, exp.Lateral)
+    ]
+    for column in tree.find_all(exp.Column) if functions else ():
+        if not column.table or isinstance(column.this, exp.Star):
+            continue
+        for function in functions:
+            if _cut(column.name) not in function.columns and _may_name(column, function):
+                written = column.sql(dialect=_DIALECT)
+                raise _Refused(f"not a column of a function in FROM: {written}")
+
+
+def _from_function(item: exp.Expr) -> _FromFunction:
+    function = item.this if isinstance(item, (exp.Table, exp.Lateral)) else item
+    written = function.sql(dialect=_DIALECT).partition("(")[0].strip('"').lower()
+    alias = _cut(item.alias)
+    # Postgres names trim btrim, ltrim or rtrim, and a cast after its operand or type.
+    name = alias or (None if isinstance(function, (exp.Trim, exp.Cast)) else written)
+    table_alias = item.args.get("alias")
+    columns = [_cut(column.name) for column in table_alias.columns] if table_alias else []
+    given = _FROM_COLUMNS.get(written, [name] if name else [])
+    ordinality = item.args.get("ordinality")
+    if isinstance(function, exp.Unnest):
+        ordinality = function.args.get("offset")
+        if isinstance(ordinality, exp.Identifier):
+            # sqlglot keeps the last name of the alias list here.
+            columns.append(_cut(ordinality.name))
+        if len(function.expressions) > 1:
+            given = [written] * len(function.expressions)
+    if ordinality:
+        given = [*given, "ordinality"]
+    return _FromFunction(item, name, columns + given[len(columns) :])
+
+
+def _may_name(column: exp.Column, function: _FromFunction) -> bool:
+    """Whether the column's qualifier names this function, or the guard can't tell.
+
+    Postgres looks in the query that holds the column, then in each one outside it.
+    What a query's FROM reads is visible everywhere in it but in its own CTEs, and,
+    inside the FROM, in no fixed way (a derived table doesn't see the one before it).
+    """
+    qualifier = _cut(column.table)
+    if function.name not in (qualifier, None):
+        return False
+    query = function.item.find_ancestor(exp.Select)
+    node: exp.Expr = column
+    while node.parent is not None:
+        part, node = node.arg_key, node.parent
+        if node is function.item and part not in _FROM_PARTS:
+            # In the function's own arguments; a join after it hangs there too.
+            return False
+        if not isinstance(node, exp.Select) or part == "with_":
+            if node is query:
+                return False
+            continue
+        if part not in _FROM_PARTS and any(
+            _cut(item.alias_or_name) == qualifier and item is not function.item
+            for item in _from_items(node)
+        ):
+            return False
+        if node is query:
+            return True
+    return False
+
+
+def _from_items(query: exp.Select) -> list[exp.Expr]:
+    """What the query's FROM reads, without what a parenthesized join holds."""
+    parts = [query.args.get("from_"), *(query.args.get("joins") or ())]
+    return [part.this for part in parts if part]
+
+
+def _cut(name: str) -> str:
+    """A name as Postgres keeps it: its first 63 bytes."""
+    return name.encode()[:63].decode(errors="ignore")
 
 
 def _render(tree: exp.Expr, tables: list[exp.Table]) -> str:

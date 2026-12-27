@@ -385,6 +385,336 @@ def test_value_function_outside_from_is_accepted() -> None:
     )
 
 
+# --- rule 7: columns of a function in FROM ----------------------------------------
+
+_LONG = "a" * 63
+_WIDE = "\u00e9" * 31  # 62 bytes
+
+
+@pytest.mark.parametrize(
+    ("sql", "column"),
+    [
+        # Postgres runs each as f(g): the login's role, a sleep, a lock that outlives the
+        # rollback, any SELECT the role may run, a catalog lookup.
+        pytest.param(
+            "select g.current_setting from unnest(array['session_authorization']) g",
+            "g.current_setting",
+            id="current_setting",
+        ),
+        pytest.param("select g.pg_sleep from generate_series(1, 1) g", "g.pg_sleep", id="pg_sleep"),
+        pytest.param(
+            "select g.pg_advisory_lock from generate_series(1, 1) as g",
+            "g.pg_advisory_lock",
+            id="pg_advisory_lock",
+        ),
+        pytest.param(
+            "select g.ts_stat from unnest(array["
+            "'select to_tsvector(rolname::text) from pg_catalog.pg_roles']) g",
+            "g.ts_stat",
+            id="ts_stat",
+        ),
+        pytest.param(
+            "select g.pg_get_userbyid from generate_series(10, 10) g",
+            "g.pg_get_userbyid",
+            id="pg_get_userbyid",
+        ),
+        # A type's name is a cast, outside rule 6's list too.
+        pytest.param(
+            "select g.regclass from unnest(array['pg_roles']) g", "g.regclass", id="a-cast"
+        ),
+        pytest.param(
+            """select "g"."pg_sleep" from generate_series(1, 1) g""", '"g"."pg_sleep"', id="quoted"
+        ),
+        # Every kind of function, and every way into FROM.
+        pytest.param(
+            "select g.current_setting from lower('SESSION_AUTHORIZATION') g",
+            "g.current_setting",
+            id="lower",
+        ),
+        pytest.param(
+            "select g.current_setting from cast('session_authorization' as text) g",
+            "g.current_setting",
+            id="cast",
+        ),
+        pytest.param(
+            "select e.current_setting from jsonb_array_elements_text('[]'::jsonb) e",
+            "e.current_setting",
+            id="jsonb_array_elements_text",
+        ),
+        pytest.param(
+            "select g.pg_sleep from generate_series(1, 1) with ordinality g",
+            "g.pg_sleep",
+            id="with-ordinality",
+        ),
+        pytest.param(
+            "select g.pg_sleep from marts.mart_threat_tags t, generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="after-a-comma",
+        ),
+        pytest.param(
+            "select g.pg_sleep from marts.mart_threat_tags t left join generate_series(1, 1) g on true",
+            "g.pg_sleep",
+            id="after-a-join",
+        ),
+        pytest.param(
+            "select g.current_setting from marts.mart_threat_tags t "
+            "cross join lateral unnest(array[t.tag]) g",
+            "g.current_setting",
+            id="after-lateral-unnest",
+        ),
+        pytest.param(
+            "select g.current_setting from marts.mart_threat_tags t, lateral lower(t.tag) g",
+            "g.current_setting",
+            id="after-lateral-lower",
+        ),
+        pytest.param(
+            "select g.pg_sleep from (marts.mart_threat_tags t cross join generate_series(1, 1) g)",
+            "g.pg_sleep",
+            id="in-a-parenthesized-join",
+        ),
+        # sqlglot keeps such a join under its first item, here the function itself.
+        pytest.param(
+            "select 1 from (generate_series(1, 1) g cross join unnest(array[g.pg_sleep]) u)",
+            "g.pg_sleep",
+            id="in-a-join-that-starts-with-the-function",
+        ),
+        # Without an alias the name is Postgres's own: trim is btrim, a cast is its type.
+        pytest.param(
+            "select unnest.current_setting from unnest(array['session_authorization'])",
+            "unnest.current_setting",
+            id="no-alias",
+        ),
+        pytest.param(
+            """select jsonb_object_keys.current_setting from "jsonb_object_keys"('{}'::jsonb)""",
+            "jsonb_object_keys.current_setting",
+            id="no-alias-quoted",
+        ),
+        pytest.param(
+            "select btrim.current_setting from trim(' session_authorization ')",
+            "btrim.current_setting",
+            id="no-alias-trim",
+        ),
+        pytest.param(
+            "select text.current_setting from cast('session_authorization' as text)",
+            "text.current_setting",
+            id="no-alias-cast",
+        ),
+        # Every clause.
+        pytest.param(
+            "select 1 from generate_series(1, 1) g where g.pg_sleep is null",
+            "g.pg_sleep",
+            id="in-where",
+        ),
+        pytest.param(
+            "select count(*) from generate_series(1, 1) g group by g.pg_sleep",
+            "g.pg_sleep",
+            id="in-group-by",
+        ),
+        pytest.param(
+            "select 1 from generate_series(1, 1) g order by g.pg_sleep",
+            "g.pg_sleep",
+            id="in-order-by",
+        ),
+        pytest.param(
+            "select 1 from generate_series(1, 1) g join marts.mart_threat_tags t on g.pg_sleep is null",
+            "g.pg_sleep",
+            id="in-on",
+        ),
+        pytest.param(
+            "select 1 from generate_series(1, 1) g, unnest(array[g.pg_sleep]) u",
+            "g.pg_sleep",
+            id="in-another-function's-argument",
+        ),
+        pytest.param(
+            "select 1 limit (select g.pg_sleep from generate_series(1, 1) g)",
+            "g.pg_sleep",
+            id="in-a-replaced-limit",
+        ),
+        # An alias list hides the column Postgres gives, so its name is a function's again.
+        pytest.param(
+            "select pg_sleep.pg_sleep from generate_series(1, 1) pg_sleep(x)",
+            "pg_sleep.pg_sleep",
+            id="alias-behind-its-list",
+        ),
+        pytest.param(
+            "select lower.lower from jsonb_array_elements_text('[]'::jsonb) lower",
+            "lower.lower",
+            id="alias-of-a-function-with-its-own-column",
+        ),
+        pytest.param(
+            """select e.key from jsonb_each('{"a":1}'::jsonb) e(k)""", "e.key", id="renamed-column"
+        ),
+        pytest.param(
+            "select g.ordinality from unnest(array['a']) with ordinality g(x, n)",
+            "g.ordinality",
+            id="renamed-ordinality",
+        ),
+        pytest.param("select g.ordinality from unnest(array['a']) g", "g.ordinality", id="none"),
+        # From a query inside the function's.
+        pytest.param(
+            "select (select g.pg_sleep) from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="from-inside",
+        ),
+        pytest.param(
+            "select (select g.pg_sleep from generate_series(1, 1) g(pg_sleep), "
+            "(select g.pg_sleep from marts.mart_threat_tags t) s) from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="from-inside-past-a-column-it-cannot-see",
+        ),
+        # A derived table doesn't see the tables beside it, nor a CTE the FROM after it,
+        # so g is the function outside.
+        pytest.param(
+            "select (select s.f from marts.mart_threat_tags g, (select g.pg_sleep as f) s) "
+            "from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="past-a-mart-beside-a-derived-table",
+        ),
+        pytest.param(
+            "select (select s.f from (select g.pg_sleep as f) s, marts.mart_threat_tags g) "
+            "from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="past-a-mart-after-a-derived-table",
+        ),
+        pytest.param(
+            "select (with c as (select g.pg_sleep as f) select c.f from c, marts.mart_threat_tags g) "
+            "from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="past-a-mart-after-a-cte",
+        ),
+        pytest.param(
+            "select (select g.pg_sleep from (marts.mart_threat_tags g cross join (select 1) z) j) "
+            "from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="past-a-mart-a-join-alias-hides",
+        ),
+        # Postgres cuts a name at 63 bytes, so these two are one.
+        pytest.param(
+            f"select {_LONG}x.pg_sleep from generate_series(1, 1) {_LONG}y",
+            f"{_LONG}x.pg_sleep",
+            id="long-names",
+        ),
+        pytest.param(
+            f"select {_WIDE}\u00e9.pg_sleep from generate_series(1, 1) {_WIDE}\u00fc",
+            f"{_WIDE}\u00e9.pg_sleep",
+            id="long-names-of-two-byte-letters",
+        ),
+        # A row type's columns aren't in the query, so they are refused as well.
+        pytest.param(
+            "select u.tag from unnest(array(select t from marts.mart_threat_tags t)) u",
+            "u.tag",
+            id="rows-of-a-mart",
+        ),
+    ],
+)
+def test_function_call_written_as_a_column_is_refused(sql: str, column: str) -> None:
+    assert _reason(sql) == f"not a column of a function in FROM: {column}"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param("SELECT g.g FROM GENERATE_SERIES(1, 1) AS g", id="the-alias"),
+        pytest.param("SELECT u.u FROM UNNEST(ARRAY['a']) AS u", id="the-alias-of-unnest"),
+        pytest.param(
+            """SELECT k.k FROM JSONB_OBJECT_KEYS(CAST('{"a":1}' AS JSONB)) AS k""",
+            id="the-alias-of-jsonb_object_keys",
+        ),
+        pytest.param("SELECT u.x FROM UNNEST(ARRAY['a']) AS u(x)", id="alias-list"),
+        pytest.param(
+            "SELECT e.value FROM JSONB_ARRAY_ELEMENTS(CAST('[1]' AS JSONB)) AS e", id="value"
+        ),
+        pytest.param(
+            "SELECT e.value FROM JSONB_ARRAY_ELEMENTS_TEXT(CAST('[1]' AS JSONB)) AS e",
+            id="value-of-text",
+        ),
+        pytest.param(
+            """SELECT e.key, e.value FROM JSONB_EACH(CAST('{"a":1}' AS JSONB)) AS e""",
+            id="key-and-value",
+        ),
+        pytest.param(
+            """SELECT e.key, e.value FROM JSONB_EACH_TEXT(CAST('{"a":1}' AS JSONB)) AS e""",
+            id="key-and-value-of-text",
+        ),
+        pytest.param(
+            """SELECT e.k, e.value FROM JSONB_EACH(CAST('{"a":1}' AS JSONB)) AS e(k)""",
+            id="alias-list-over-the-first-column",
+        ),
+        pytest.param(
+            "SELECT u.u, u.ordinality FROM UNNEST(ARRAY['a']) WITH ORDINALITY AS u", id="ordinality"
+        ),
+        pytest.param(
+            "SELECT u.x, u.ordinality FROM UNNEST(ARRAY['a']) WITH ORDINALITY AS u(x)",
+            id="ordinality-after-an-alias-list",
+        ),
+        pytest.param(
+            "SELECT u.x, u.n FROM UNNEST(ARRAY['a']) WITH ORDINALITY AS u(x, n)",
+            id="ordinality-in-the-alias-list",
+        ),
+        pytest.param(
+            "SELECT g.g, g.ordinality FROM GENERATE_SERIES(1, 1) WITH ORDINALITY AS g",
+            id="ordinality-of-generate_series",
+        ),
+        pytest.param(
+            "SELECT e.value, e.ordinality FROM marts.mart_data_quality AS q "
+            "CROSS JOIN LATERAL JSONB_ARRAY_ELEMENTS(q.tlp_distribution) WITH ORDINALITY AS e",
+            id="ordinality-after-lateral",
+        ),
+        pytest.param(
+            "SELECT u.x, u.n FROM marts.mart_threat_tags AS t "
+            "CROSS JOIN LATERAL UNNEST(ARRAY[t.tag]) WITH ORDINALITY AS u(x, n)",
+            id="alias-list-after-lateral-unnest",
+        ),
+        pytest.param(
+            "SELECT t.tag FROM marts.mart_threat_tags AS t "
+            "JOIN LATERAL UNNEST(ARRAY[t.tag]) AS unnest(x) ON unnest.x = t.tag",
+            id="alias-like-the-function-after-lateral-unnest",
+        ),
+        pytest.param(
+            "SELECT u.x, u.unnest FROM UNNEST(ARRAY['a'], ARRAY['b']) AS u(x)",
+            id="unnest-of-two-arrays",
+        ),
+        pytest.param(
+            "SELECT generate_series.generate_series FROM GENERATE_SERIES(1, 1)", id="no-alias"
+        ),
+        pytest.param("SELECT unnest.unnest FROM UNNEST(ARRAY['a'])", id="no-alias-unnest"),
+        pytest.param(
+            "SELECT jsonb_array_elements.value FROM JSONB_ARRAY_ELEMENTS(CAST('[1]' AS JSONB))",
+            id="no-alias-value",
+        ),
+        pytest.param('SELECT "G"."G" FROM GENERATE_SERIES(1, 1) AS "G"', id="quoted"),
+        pytest.param("SELECT g.* FROM GENERATE_SERIES(1, 1) AS g", id="star"),
+        # A mart's column beside a function, one a function's argument reads, and a mart
+        # with the alias of a function outside it.
+        pytest.param(
+            "SELECT t.pg_typeof, g.g FROM marts.mart_threat_tags AS t, GENERATE_SERIES(1, 1) AS g",
+            id="beside-a-mart",
+        ),
+        pytest.param(
+            "SELECT (SELECT MAX(e.value) FROM JSONB_EACH_TEXT(e.tlp_distribution) AS e) "
+            "FROM marts.mart_data_quality AS e",
+            id="argument-from-outside",
+        ),
+        pytest.param(
+            "SELECT (SELECT MAX(g.tag) FROM marts.mart_threat_tags AS g) "
+            "FROM GENERATE_SERIES(1, 1) AS g",
+            id="mart-that-hides-a-function",
+        ),
+        pytest.param(
+            "SELECT (SELECT MAX(g.tag) FROM marts.mart_top_pulses AS p "
+            "CROSS JOIN marts.mart_threat_tags AS g) FROM GENERATE_SERIES(1, 1) AS g",
+            id="joined-mart-that-hides-a-function",
+        ),
+        pytest.param(
+            "SELECT (SELECT MAX(u.y) FROM UNNEST(ARRAY[u.x]) AS u(y)) FROM UNNEST(ARRAY['a']) AS u(x)",
+            id="function-that-hides-a-function",
+        ),
+    ],
+)
+def test_column_of_a_function_in_from_is_accepted(sql: str) -> None:
+    assert _accepted(sql).sql == f"{sql} {_CAPPED}"
+
+
 @pytest.mark.parametrize("name", ["arg_min", "min_by", "argmin"])
 @pytest.mark.parametrize(
     "arguments",
