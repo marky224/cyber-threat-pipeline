@@ -683,6 +683,12 @@ _WIDE = "\u00e9" * 31  # 62 bytes
             "e.e",
             id="behind-two-casts-and-parentheses",
         ),
+        pytest.param(
+            "select u.current_setting from generate_series(1, 1) g, "
+            "unnest(array['session_authorization']) u",
+            "u.current_setting",
+            id="second-function-in-from",
+        ),
         # An ORDER BY after a parenthesized query sorts inside it, where its FROM is visible.
         pytest.param(
             "select * from ((select 1 as a from generate_series(1, 1) g) "
@@ -2317,6 +2323,9 @@ def test_comma_that_follows_no_count_in_array_or_in_is_accepted(sql: str, render
         pytest.param("select 1 offset (array[(select 1), 2])[1]", id="in-an-offset"),
         # After array(query) Postgres takes nothing; sqlglot drops it.
         pytest.param("select array(select 1 where true, pg_shadow)", id="after-where"),
+        pytest.param(
+            "select array(select 1 union select 2 where true, pg_shadow)", id="after-a-union"
+        ),
         pytest.param("select array((select 1), pg_shadow)", id="after-a-parenthesis"),
         pytest.param('select "array"((select 1), 2)', id="in-a-quoted-array"),
     ],
