@@ -123,10 +123,11 @@ The rules, in order:
    those Postgres gives it (``_FROM_COLUMNS``, or one named like its alias, and
    ``ordinality``), renamed from the first one on by its alias list. They are the
    same through a cast to the type the function returns, which Postgres drops.
-   Names are looked up as Postgres does, from the column's own query outwards;
-   where the guard can't tell whether the qualifier names the function, the
-   function must have the column too. The columns of a row (``unnest`` of an array of a mart's
-   rows) aren't in the query, so naming one is refused.
+   Names are looked up as Postgres does, from the column's own query outwards; an
+   ORDER BY after a parenthesized query is part of that query, as Postgres sorts
+   inside it. Where the guard can't tell whether the qualifier names the function,
+   the function must have the column too. The columns of a row (``unnest`` of an
+   array of a mart's rows) aren't in the query, so naming one is refused.
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit
    or a limit that isn't an integer literal becomes ``ROW_CAP + 1``. FETCH
@@ -197,7 +198,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -1060,6 +1061,19 @@ def _names_cte(table: exp.Table, scope: Scope) -> bool:
     )
 
 
+def _around(node: exp.Expr) -> Iterator[tuple[exp.Expr, str | None]]:
+    """What holds the node, from the inside out, each with the part of it that does.
+
+    An ORDER BY after a parenthesized query is that query's own to Postgres, which sorts
+    inside it, so the query comes before its parentheses do.
+    """
+    while node.parent is not None:
+        part, node = node.arg_key, node.parent
+        if isinstance(node, exp.Subquery) and part == "order":
+            yield node.unnest(), part
+        yield node, part
+
+
 @dataclass(frozen=True)
 class _FromFunction:
     """A function in FROM: its node there, and the names Postgres gives it and its columns.
@@ -1130,9 +1144,7 @@ def _may_name(column: exp.Column, function: _FromFunction) -> bool:
     if function.name not in (qualifier, None):
         return False
     query = function.item.find_ancestor(exp.Select)
-    node: exp.Expr = column
-    while node.parent is not None:
-        part, node = node.arg_key, node.parent
+    for node, part in _around(column):
         if node is function.item and part not in _FROM_PARTS:
             # In the function's own arguments; a join after it hangs there too.
             return False

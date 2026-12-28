@@ -619,6 +619,25 @@ _WIDE = "\u00e9" * 31  # 62 bytes
             "e.e",
             id="behind-two-casts-and-parentheses",
         ),
+        # An ORDER BY after a parenthesized query sorts inside it, where its FROM is visible.
+        pytest.param(
+            "select * from ((select 1 as a from generate_series(1, 1) g) "
+            "order by g.pg_sleep is null) s",
+            "g.pg_sleep",
+            id="order-by-after-a-parenthesized-query",
+        ),
+        pytest.param(
+            "select 1 in (((select 1 from generate_series(1, 1) g)) "
+            "order by (select g.pg_sleep is null))",
+            "g.pg_sleep",
+            id="order-by-after-two-parentheses",
+        ),
+        pytest.param(
+            "select ((select 1 from generate_series(1, 1) g limit 1) order by g.pg_sleep is null) "
+            "from marts.mart_threat_tags g",
+            "g.pg_sleep",
+            id="order-by-after-a-parenthesized-query-past-a-mart",
+        ),
         # A row type's columns aren't in the query, so they are refused as well.
         pytest.param(
             "select u.tag from unnest(array(select t from marts.mart_threat_tags t)) u",
@@ -740,6 +759,11 @@ def test_function_call_written_as_a_column_is_refused(sql: str, column: str) -> 
         pytest.param(
             "SELECT c.c FROM (SELECT 'x' AS jsonb_each) AS q, CAST(jsonb_each AS TEXT) AS c",
             id="cast-of-a-column-named-like-a-function",
+        ),
+        pytest.param(
+            "SELECT ((SELECT 1 FROM marts.mart_threat_tags AS g LIMIT 1) ORDER BY g.tag) "
+            "FROM GENERATE_SERIES(1, 1) AS g",
+            id="order-by-after-a-parenthesized-mart-that-hides-a-function",
         ),
     ],
 )
