@@ -205,7 +205,8 @@ sqlglot parses it as a column, so the function allow-list doesn't see it. Rule 7
 refuses that for a function in FROM, whose value may be a plain one that any
 one-argument function takes, as long as sqlglot's tree shows the function and its
 name as Postgres reads them. Where it doesn't, the runner's check of Postgres's
-plan is the second wall (``runner.py``, which also says what a plan doesn't show).
+plan is the second wall, except in the places a plan doesn't show, which
+``runner.py`` lists.
 For a mart, a CTE or a subquery ``t`` is a row, so it still reaches the functions
 that take one row argument, such as ``t.pg_typeof``, none of which has a side
 effect; ``t.pg_sleep`` fails as an unknown column.

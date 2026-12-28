@@ -47,13 +47,22 @@ stage does; `ask` and the eval never open `NEON_DATABASE_URL`.
    shows a table that isn't one of the 11 marts, or a function or cast that
    isn't on the runner's list.
 
-   A plan doesn't show everything. For these, the guard alone decides:
+   A plan doesn't show everything. A call the guard misses can stand in a place
+   the plan hides, and then it runs: there the plan check is no second wall, and
+   the guard alone decides. The places known so far:
    - a function Postgres works out while planning: an immutable one of
      constants, which by Postgres's definition reads no table;
-   - a function in a `LIMIT` or `OFFSET` count, in a window frame's bounds, or in
-     a `VALUES` list of several rows (a table that a subquery reads there does
-     show);
-   - an operator, or a function Postgres rewrites as one.
+   - an operator, or a function Postgres rewrites as one;
+   - a function or a cast in a `LIMIT` or `OFFSET` count, in a window frame's
+     bounds, or in a `VALUES` list of several rows, or of one row with a volatile
+     function in it (`values (pg_advisory_lock(7)::text)`);
+   - before Postgres 17, also a function or a cast compared with a subquery: on
+     the left of `IN`, or of an operator with `ANY` or `ALL`; in a row compared
+     with a subquery that uses the outer query's columns; or compared with `=`
+     inside an `EXISTS` that uses them. `EXPLAIN` there can print only
+     `(SubPlan 1)`. Production runs 17; CI and `make analyst-check` run 15.
+
+   A table that a subquery reads in one of the last two does show.
 
 Every model-written string and every value is printed with control characters
 escaped.

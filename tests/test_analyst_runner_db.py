@@ -368,6 +368,11 @@ _SETTING = "unnest(array['session_authorization'])"
             id="in-a-one-time-filter",
         ),
         pytest.param(
+            "values (current_setting('port'))",
+            "function not allowed: current_setting",
+            id="in-a-one-row-values",
+        ),
+        pytest.param(
             """select "initcap"(tag) from marts.mart_threat_tags""",
             "function not allowed: initcap",
             id="quoted",
@@ -652,6 +657,11 @@ def test_every_function_that_takes_a_whole_row_is_accepted(
     assert {"pg_typeof", "row_to_json", "count", "concat"} <= taken
 
 
+# A function the guard refuses, and a cast it refuses, to put in the same places.
+_CALL = "current_setting('port')"
+_CAST = "'pg_class'::text::regclass::text"
+
+
 @pytest.mark.usefixtures("mart")
 @pytest.mark.parametrize(
     "sql",
@@ -661,6 +671,10 @@ def test_every_function_that_takes_a_whole_row_is_accepted(
         pytest.param("select 1 limit length(current_setting('port'))", id="limit"),
         pytest.param("select 1 offset length(current_setting('port'))", id="offset"),
         pytest.param("select * from (values (current_setting('port')), ('b')) v", id="values"),
+        pytest.param("values (pg_advisory_lock(7)::text)", id="one-row-values-volatile"),
+        pytest.param(
+            "values (random(), current_setting('port'))", id="one-row-values-beside-a-volatile-one"
+        ),
         pytest.param(
             "select sum(pulse_count) over (order by tag rows length(current_setting('port')) "
             "preceding) from marts.mart_threat_tags",
@@ -678,8 +692,53 @@ def test_every_function_that_takes_a_whole_row_is_accepted(
 def test_what_a_plan_does_not_show_is_left_to_the_guard(
     login: psycopg.Connection[tuple[Any, ...]], sql: str
 ) -> None:
-    assert isinstance(guard.check(sql), guard.Refusal)
-    runner.run(login, sql)
+    for text in (sql, sql.replace(_CALL, _CAST)):
+        assert isinstance(guard.check(text), guard.Refusal)
+        runner.run(login, text)
+
+
+@pytest.mark.usefixtures("mart")
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(
+            "select current_setting('port') in (select tag from marts.mart_threat_tags)", id="in"
+        ),
+        pytest.param(
+            "select current_setting('port') = any (select tag from marts.mart_threat_tags)",
+            id="any",
+        ),
+        pytest.param(
+            "select current_setting('port') < all (select tag from marts.mart_threat_tags)",
+            id="all",
+        ),
+        pytest.param(
+            "select (current_setting('port'), 1) = (select u.tag, 1 from marts.mart_threat_tags u "
+            "where u.pulse_count = t.pulse_count limit 1) from marts.mart_threat_tags t",
+            id="row",
+        ),
+        pytest.param(
+            "select exists(select 1 from marts.mart_threat_tags u "
+            "where u.tag = t.tag || current_setting('port')) from marts.mart_threat_tags t",
+            id="exists",
+        ),
+    ],
+)
+def test_a_comparison_with_a_subquery_shows_only_from_postgres_17_on(
+    login: psycopg.Connection[tuple[Any, ...]], sql: str
+) -> None:
+    for text, reason in (
+        (sql, "function not allowed: current_setting"),
+        (sql.replace(_CALL, _CAST), "cast not allowed: regclass"),
+    ):
+        assert isinstance(guard.check(text), guard.Refusal)
+        if login.info.server_version < 170000:
+            plan = str(login.execute(f"explain (verbose, format json) {text}").fetchone())
+            assert re.search(r"'Output': \['\((hashed )?SubPlan \d\)'\]", plan)
+            runner.run(login, text)
+        else:
+            with pytest.raises(runner.PlanRefused, match=f"^plan: {reason}$"):
+                runner.run(login, text)
 
 
 @pytest.mark.usefixtures("mart")
@@ -687,6 +746,37 @@ def test_what_a_plan_does_not_show_is_left_to_the_guard(
     "sql",
     [
         pytest.param("select 1 limit (select count(*) from pg_roles)", id="limit"),
+        pytest.param("select 1 offset (select count(*) from pg_roles)", id="offset"),
+        pytest.param(
+            "values ((select count(*) from pg_roles), random())", id="one-row-values-volatile"
+        ),
+        pytest.param(
+            "select (select count(*) from pg_roles) in "
+            "(select pulse_count from marts.mart_threat_tags)",
+            id="in",
+        ),
+        pytest.param(
+            "select (select count(*) from pg_roles) = any "
+            "(select pulse_count from marts.mart_threat_tags)",
+            id="any",
+        ),
+        pytest.param(
+            "select (select count(*) from pg_roles) = all "
+            "(select pulse_count from marts.mart_threat_tags)",
+            id="all",
+        ),
+        pytest.param(
+            "select ((select count(*) from pg_roles), 1) = "
+            "(select u.pulse_count, 1 from marts.mart_threat_tags u where u.tag = t.tag limit 1) "
+            "from marts.mart_threat_tags t",
+            id="row",
+        ),
+        pytest.param(
+            "select exists(select 1 from marts.mart_threat_tags u "
+            "where u.pulse_count = t.pulse_count + (select count(*) from pg_roles)) "
+            "from marts.mart_threat_tags t",
+            id="exists",
+        ),
         pytest.param(
             "select * from (values ((select count(*) from pg_roles)), (2)) v", id="values"
         ),
