@@ -133,6 +133,11 @@ The rules, in order:
    inside it. Where the guard can't tell whether the qualifier names the function,
    the function must have the column too. The columns of a row (``unnest`` of an
    array of a mart's rows) aren't in the query, so naming one is refused.
+   Last, after rule 8, a join that sqlglot reads as ASOF, SEMI, ANTI,
+   STRAIGHT_JOIN or DIRECTED is refused, and so is a UNION, INTERSECT or EXCEPT
+   with any such word, or a join's side, before it: Postgres has none of these,
+   and reads the word as a name, or rejects it. In ``from generate_series(1, 9) asof join t on
+   true`` it is the function's alias, which the tree doesn't have.
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit
    or a limit that isn't an integer literal becomes ``ROW_CAP + 1``. FETCH
@@ -425,6 +430,10 @@ _FROM_COLUMNS: dict[str, list[str]] = {
 # with no comma or JOIN before it, which Postgres rejects.)
 _FROM_PARTS = ("from_", "joins")
 
+# The words sqlglot may read before JOIN. It has others (ASOF, SEMI, ANTI, STRAIGHT_JOIN,
+# DIRECTED), which Postgres reads as the alias of the table before them.
+_JOIN_WORDS = frozenset({"", "NATURAL", "INNER", "OUTER", "CROSS"})
+
 # The most arguments Postgres takes for each function, by the name as written.
 # coalesce, concat, greatest, least, unnest, json_extract_path, rank and
 # dense_rank take any number (the last two before WITHIN GROUP). Four names
@@ -639,6 +648,7 @@ def check(text: str) -> Checked | Refusal:
         _check_literals(text, rendering)
         _check_count_commas(text)
         _check_arrays(tree)
+        _check_joins(tree)
         _check_interval_strings(text, tree)
     except _Refused as refused:
         return Refusal(str(refused))
@@ -903,6 +913,18 @@ def _check_arrays(tree: exp.Expr) -> None:
             and (len(elements) > 1 or array.args.get("value_constructor"))
         ):
             raise _Refused("rendering changes an array that starts with a query")
+
+
+def _check_joins(tree: exp.Expr) -> None:
+    """Rule 7, checked after rule 8: no join of a kind Postgres doesn't have."""
+    for join in tree.find_all(exp.Join):
+        for word in (join.method, join.kind, "DIRECTED" if join.args.get("directed") else ""):
+            if word not in _JOIN_WORDS:
+                raise _Refused(f"join not allowed: {word}")
+    for operation in tree.find_all(exp.SetOperation):
+        # from t semi union select ...: SEMI is t's alias.
+        if word := operation.side or operation.kind:
+            raise _Refused(f"set operation not allowed: {word} {operation.key.upper()}")
 
 
 def _has_straight_join(tree: exp.Expr) -> bool:

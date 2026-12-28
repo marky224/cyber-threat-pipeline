@@ -835,6 +835,95 @@ def test_column_of_a_function_in_from_is_accepted(sql: str) -> None:
     assert _accepted(sql).sql == f"{sql} {_CAPPED}"
 
 
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        # Postgres reads each word as the alias of the table before it: the column names it.
+        pytest.param(
+            "select asof.current_setting from unnest(array['session_authorization']) asof "
+            "join (select 1) z on true",
+            "join not allowed: ASOF",
+            id="asof",
+        ),
+        pytest.param(
+            "select asof.pg_advisory_lock from generate_series(7, 7) asof cross join (select 1) z",
+            "join not allowed: ASOF",
+            id="asof-cross",
+        ),
+        pytest.param(
+            "select semi.current_setting from unnest(array['session_authorization']) semi "
+            "join (select 'session_authorization' as semi) z using (semi)",
+            "join not allowed: SEMI",
+            id="semi",
+        ),
+        pytest.param(
+            "select anti.current_setting from (select 1) q "
+            "join (unnest(array['session_authorization']) anti join (select 1) z on true) on true",
+            "join not allowed: ANTI",
+            id="anti-in-parentheses",
+        ),
+        pytest.param(
+            "with b as (select 1 as a) select (select mart_threat_tags.current_setting "
+            "from marts.mart_threat_tags straight_join (b) limit 1) "
+            "from unnest(array['session_authorization']) mart_threat_tags",
+            "join not allowed: STRAIGHT_JOIN",
+            id="straight_join",
+        ),
+        # DIRECTED after an alias is no name to Postgres, which rejects it; sqlglot drops it.
+        pytest.param(
+            "select 1 from marts.mart_threat_tags t directed join marts.mart_threat_tags u on true",
+            "join not allowed: DIRECTED",
+            id="directed",
+        ),
+        pytest.param(
+            "select semi.current_setting from unnest(array['session_authorization']) semi "
+            "union select 'a'",
+            "set operation not allowed: SEMI UNION",
+            id="semi-union",
+        ),
+        pytest.param(
+            "select anti.current_setting from unnest(array['session_authorization']) anti "
+            "except all select 'a'",
+            "set operation not allowed: ANTI EXCEPT",
+            id="anti-except",
+        ),
+        pytest.param(
+            "select 1 from marts.mart_threat_tags left intersect select 1",
+            "set operation not allowed: LEFT INTERSECT",
+            id="left-intersect",
+        ),
+    ],
+)
+def test_alias_that_sqlglot_reads_as_a_join_word_is_refused(sql: str, reason: str) -> None:
+    assert _reason(sql) == reason
+
+
+@pytest.mark.parametrize(
+    "join", ["NATURAL JOIN", "NATURAL LEFT JOIN", "CROSS JOIN", "LEFT JOIN", "INNER JOIN"]
+)
+def test_join_postgres_has_is_accepted(join: str) -> None:
+    condition = "" if join.startswith(("NATURAL", "CROSS")) else " ON TRUE"
+    sql = (
+        f"SELECT t.tag FROM marts.mart_threat_tags AS t {join} marts.mart_threat_tags AS u"
+        f"{condition}"
+    )
+    assert _accepted(sql).sql == f"{sql} {_CAPPED}"
+
+
+@pytest.mark.parametrize("word", ["asof", "semi", "anti", "straight_join", "directed"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("SELECT X.tag FROM marts.mart_threat_tags AS X CROSS JOIN c", id="after-as"),
+        pytest.param('SELECT "X".tag FROM marts.mart_threat_tags AS "X", c', id="quoted"),
+        pytest.param("SELECT c.X FROM c UNION SELECT 1", id="after-a-dot"),
+    ],
+)
+def test_join_word_that_is_a_name_is_accepted(query: str, word: str) -> None:
+    sql = f"WITH c AS (SELECT 1 AS {word}) {query.replace('X', word)}"
+    assert _accepted(sql).sql == f"{sql} {_CAPPED}"
+
+
 @pytest.mark.parametrize("name", ["arg_min", "min_by", "argmin"])
 @pytest.mark.parametrize(
     "arguments",
