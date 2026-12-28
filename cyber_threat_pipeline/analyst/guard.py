@@ -108,8 +108,13 @@ The rules, in order:
    and it drops json's modifier as it parses.
 7. Identifiers are first normalized the way Postgres folds them (unquoted names
    to lower case; quoted ones stay as written), so sqlglot's scope analysis
-   matches a CTE reference the way Postgres does. Every table that isn't a CTE
-   reference must be one of the 11 marts, written ``marts.<name>`` or
+   compares a CTE reference's name the way Postgres does. A table is a CTE
+   reference only where a WITH around it defines its name, before it unless the
+   WITH is RECURSIVE: when a clause follows a parenthesized query, sqlglot's scope
+   gives that query's CTEs to the query around it as well (``select rolname from
+   pg_roles where 1 = (with pg_roles as (select 1) (select 1) limit 1)``). Every
+   table that isn't a CTE reference must be one of the 11 marts, written
+   ``marts.<name>`` or
    ``<name>``, with no catalog part. A CTE named like a mart is refused, and so
    is a function call where a table's schema or catalog goes
    (``floor(1).mart_top_pulses``): sqlglot reads it as an empty schema, and the
@@ -1058,7 +1063,29 @@ def _names_cte(table: exp.Table, scope: Scope) -> bool:
         and not table.db
         and not table.catalog
         and table.name in scope.cte_sources
+        and _with_defines(table)
     )
+
+
+def _with_defines(table: exp.Table) -> bool:
+    """Whether a WITH around the table defines its name, as Postgres looks it up.
+
+    sqlglot's scope also has the CTEs of a parenthesized query inside this one when a
+    clause follows its parenthesis: ``(with c as (...) (select 1) limit 1)``.
+    """
+    cte: exp.Expr | None = None
+    for node, part in _around(table):
+        if isinstance(node, exp.CTE):
+            cte = node
+        # Inside a WITH, a CTE sees the ones before it, or all of them after RECURSIVE.
+        within = isinstance(node, exp.With)
+        ctes = node if within else node.args.get("with_") if part != "with_" else None
+        for other in ctes.expressions if ctes else ():
+            if within and other is cte and not node.args.get("recursive"):
+                break
+            if other.alias == table.name:
+                return True
+    return False
 
 
 def _around(node: exp.Expr) -> Iterator[tuple[exp.Expr, str | None]]:

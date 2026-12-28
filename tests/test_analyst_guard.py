@@ -329,10 +329,74 @@ def test_function_where_a_table_name_part_goes_is_refused(sql: str, reason_name:
             "table not allowed: pg_roles",
             id="cte-read-before-it-is-defined",
         ),
+        # A CTE of a query inside this one isn't visible here. sqlglot's scope says it is
+        # when a clause follows that query's parenthesis.
+        pytest.param(
+            "select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-with-a-limit",
+        ),
+        pytest.param(
+            "select name from pg_settings "
+            "where 1 = (with pg_settings as (select 1) (select 1) offset 0)",
+            "table not allowed: pg_settings",
+            id="cte-of-an-inner-query-with-an-offset",
+        ),
+        pytest.param(
+            "select usename from pg_stat_activity "
+            "where 1 = (with pg_stat_activity as (select 1) (select 1) order by 1)",
+            "table not allowed: pg_stat_activity",
+            id="cte-of-an-inner-query-with-an-order-by",
+        ),
+        pytest.param(
+            "with a as (select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)), "
+            "pg_roles as (select 1) select * from a",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-and-one-defined-later",
+        ),
+        pytest.param(
+            "with c as (select 1) select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-beside-another-cte",
+        ),
+        pytest.param(
+            "with pg_roles as (select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)) select * from pg_roles",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-in-a-cte-of-its-name",
+        ),
     ],
 )
 def test_search_path_and_cte_tricks_are_refused(sql: str, reason: str) -> None:
     assert _reason(sql) == reason
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(
+            "WITH c AS (SELECT 1 AS n), d AS (SELECT n FROM c) SELECT * FROM d", id="earlier-cte"
+        ),
+        pytest.param(
+            "WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3) "
+            "SELECT * FROM c",
+            id="recursive",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT 1 AS n) SELECT (SELECT n FROM (SELECT n FROM c) AS s)",
+            id="from-inside",
+        ),
+        pytest.param(
+            "SELECT (WITH c AS (SELECT 1 AS n) (SELECT n FROM c) LIMIT 1)",
+            id="with-before-a-parenthesized-query",
+        ),
+    ],
+)
+def test_cte_where_postgres_sees_it_is_accepted(sql: str) -> None:
+    assert _accepted(sql).sql == f"{sql} {_CAPPED}"
 
 
 _VALUE_NAMES = [
