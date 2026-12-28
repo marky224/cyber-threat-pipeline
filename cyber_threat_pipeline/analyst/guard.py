@@ -139,8 +139,9 @@ The rules, in order:
    array of a mart's rows) aren't in the query, so naming one is refused.
    Last, after rule 8, a join that sqlglot reads as ASOF, SEMI, ANTI,
    STRAIGHT_JOIN or DIRECTED is refused, and so is a UNION, INTERSECT or EXCEPT
-   with any such word, or a join's side, before it: Postgres has none of these,
-   and reads the word as a name, or rejects it. In ``from generate_series(1, 9) asof join t on
+   that it reads with SEMI, ANTI, INNER, OUTER, CROSS or a join's side before it
+   (``select 1 inner union select 2``): Postgres has none of these, and reads the
+   word as a name, or rejects it. In ``from generate_series(1, 9) asof join t on
    true`` it is the function's alias, which the tree doesn't have.
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit

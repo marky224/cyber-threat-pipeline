@@ -898,6 +898,22 @@ def test_column_of_a_function_in_from_is_accepted(sql: str) -> None:
             "set operation not allowed: LEFT INTERSECT",
             id="left-intersect",
         ),
+        # A set operation is refused after a word that Postgres does have before JOIN too.
+        pytest.param(
+            "select 1 inner union select 2",
+            "set operation not allowed: INNER UNION",
+            id="inner-union",
+        ),
+        pytest.param(
+            "select 1 outer except select 2",
+            "set operation not allowed: OUTER EXCEPT",
+            id="outer-except",
+        ),
+        pytest.param(
+            "select 1 cross intersect select 2",
+            "set operation not allowed: CROSS INTERSECT",
+            id="cross-intersect",
+        ),
     ],
 )
 def test_alias_that_sqlglot_reads_as_a_join_word_is_refused(sql: str, reason: str) -> None:
