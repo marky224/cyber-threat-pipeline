@@ -13,6 +13,7 @@ DB-integration (gated on NEON_DATABASE_URL, see conftest.py).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -339,7 +340,7 @@ _SETTING = "unnest(array['session_authorization'])"
             "cast not allowed: xml",
             id="is-document",
         ),
-        # A table, a function in each place a plan keeps an expression, and a cast.
+        # A table, a function in some of the places a plan keeps an expression, and a cast.
         pytest.param(
             f"select x from {_PROBE}", f"table not allowed: {_PROBE}", id="a-table-in-marts"
         ),
@@ -349,7 +350,7 @@ _SETTING = "unnest(array['session_authorization'])"
         pytest.param(
             "select 1 from marts.mart_threat_tags where tag = current_setting('port')",
             "function not allowed: current_setting",
-            id="in-a-filter",
+            id="in-an-index-condition",
         ),
         pytest.param(
             "select 1 from marts.mart_threat_tags order by md5(tag)",
@@ -370,6 +371,11 @@ _SETTING = "unnest(array['session_authorization'])"
             """select "initcap"(tag) from marts.mart_threat_tags""",
             "function not allowed: initcap",
             id="quoted",
+        ),
+        pytest.param(
+            """select "overlay"(tag, 'x', 1) from marts.mart_threat_tags""",
+            'function not allowed: "overlay"',
+            id="quoted-by-postgres",
         ),
         pytest.param("select current_user", "syntax not allowed: CURRENT_USER", id="current_user"),
         pytest.param(
@@ -399,6 +405,57 @@ def test_a_plan_that_shows_more_than_the_guard_allows_is_refused(
         runner.run(login, sql)
     assert str(refused.value) == f"plan: {reason}"
     _usable(login)
+
+
+@pytest.mark.usefixtures("mart")
+@pytest.mark.parametrize(
+    ("part", "settings", "sql"),
+    [
+        pytest.param(
+            "Filter",
+            "",
+            "select 1 from marts.mart_threat_tags "
+            "where pulse_count = length(current_setting('port'))",
+            id="filter",
+        ),
+        pytest.param(
+            "Join Filter",
+            "",
+            "select t.tag from marts.mart_threat_tags t left join marts.mart_threat_tags u "
+            "on t.pulse_count > u.pulse_count + length(current_setting('port'))",
+            id="join-filter",
+        ),
+        pytest.param(
+            "Hash Cond",
+            "set enable_mergejoin = off; set enable_nestloop = off",
+            "select t.tag from marts.mart_threat_tags t join marts.mart_threat_tags u "
+            "on t.tag || current_setting('port') = u.tag",
+            id="hash-condition",
+        ),
+        pytest.param(
+            "Index Cond",
+            "set enable_seqscan = off; set enable_bitmapscan = off",
+            "select 1 from marts.mart_threat_tags where tag = current_setting('port')",
+            id="index-condition",
+        ),
+        pytest.param(
+            "Run Condition",
+            "",
+            "select 1 from (select row_number() over (order by tag) r "
+            "from marts.mart_threat_tags) t where r < length(current_setting('port'))",
+            id="run-condition",
+        ),
+    ],
+)
+def test_a_function_that_only_one_part_of_a_plan_shows_is_refused(
+    login: psycopg.Connection[tuple[Any, ...]], part: str, settings: str, sql: str
+) -> None:
+    login.execute(settings)
+    plan = str(login.execute(f"explain (verbose, format json) {sql}").fetchone())
+    assert re.search(rf"""'{part}': "[^"]*current_setting\(""", plan)
+    assert plan.count("current_setting(") == 1
+    with pytest.raises(runner.PlanRefused, match=r"^plan: function not allowed: current_setting$"):
+        runner.run(login, sql)
 
 
 def test_a_table_named_like_a_mart_in_another_schema_is_refused(
