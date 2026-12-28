@@ -924,6 +924,39 @@ def test_join_word_that_is_a_name_is_accepted(query: str, word: str) -> None:
     assert _accepted(sql).sql == f"{sql} {_CAPPED}"
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot reads the query as exists's argument, and the ORDER BY as the call's own.
+        pytest.param(
+            "select exists((select 1 from unnest(array["
+            "'select to_tsvector(rolname::text) from pg_catalog.pg_roles']) g) "
+            "order by g.ts_stat is null)",
+            id="order-by",
+        ),
+        pytest.param("select exists((select 1) limit 1)", id="limit"),
+        pytest.param("select exists(1)", id="no-query"),
+    ],
+)
+def test_exists_of_more_than_one_query_is_refused(sql: str) -> None:
+    assert _reason(sql) == "exists(...) must hold one query"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT 1",
+        "(SELECT 1)",
+        "VALUES (1)",
+        "(VALUES (1))",
+        "WITH c AS (SELECT 1) SELECT * FROM c",
+        "(SELECT 1) UNION (SELECT 2) ORDER BY 1",
+    ],
+)
+def test_exists_of_one_query_is_accepted(query: str) -> None:
+    assert _accepted(f"select exists({query})").sql == f"SELECT EXISTS({query}) {_CAPPED}"
+
+
 @pytest.mark.parametrize("name", ["arg_min", "min_by", "argmin"])
 @pytest.mark.parametrize(
     "arguments",

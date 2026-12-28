@@ -62,7 +62,9 @@ The rules, in order:
    ``array(query)`` with nothing after the query: sqlglot writes every one as
    ``ARRAY(query)``, so ``array[(select 1), 2]`` would return ``{1}``, and
    ``array[(select 1 where false)]`` ``{}`` instead of ``{NULL}``. That one is
-   checked after rule 8, like rule 3's commas.
+   checked after rule 8, like rule 3's commas. ``exists(...)`` must hold one
+   query: sqlglot reads ``exists((select ...) order by x)`` as a call whose
+   argument is the query.
 5. A typed function must be on ``_FUNCTIONS``, and an ``Anonymous`` one's
    lower-cased name on ``_FUNCTION_NAMES``. A schema-qualified function call is
    refused. A function in FROM is checked here, as a function. The names in
@@ -727,6 +729,9 @@ def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
             raise _Refused("date_part or extract unit must be one plain word")
         if isinstance(node, exp.JSONPathKey) and node.this == "":
             raise _Refused("rendering drops an empty JSON key")
+        if isinstance(node, exp.Exists) and not isinstance(node.this, (exp.Query, exp.Values)):
+            # exists((select ...) order by x): sqlglot reads the query as an argument.
+            raise _Refused("exists(...) must hold one query")
         if isinstance(node, exp.DataTypeParam) and (
             node.args.get("expression") is not None or not _integer_modifier(node.this)
         ):
