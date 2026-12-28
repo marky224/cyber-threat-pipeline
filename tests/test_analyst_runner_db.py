@@ -1,10 +1,12 @@
 """The analyst's runner against Postgres, as a test login in analyst_ro.
 
 Each query here is sent straight to the runner, past the guard, to prove the
-runner's own walls: the extended protocol (one statement), the timeout, the
-READ ONLY transaction, the session check and the cap + 1 stream read. The test
-logins and the probe table and sequence are test doubles made in the throwaway
-database; the module and the tests that make them drop them when they end.
+runner's own walls: the check of Postgres's plan, the extended protocol (one
+statement), the timeout, the READ ONLY transaction, the session check and the
+cap + 1 stream read. A test of a wall behind the plan check steps past that
+check too (``past_the_plan``). The test logins, the probe table and sequence and
+the empty mart are test doubles made in the throwaway database; the module and
+the tests that make them drop them when they end.
 
 DB-integration (gated on NEON_DATABASE_URL, see conftest.py).
 """
@@ -20,8 +22,9 @@ import pytest
 from psycopg.conninfo import make_conninfo
 from psycopg.pq import TransactionStatus
 
-from cyber_threat_pipeline.analyst import runner
+from cyber_threat_pipeline.analyst import guard, runner
 from cyber_threat_pipeline.analyst.guard import ROW_CAP
+from tests.test_analyst_guard import _FULL_CALLS
 
 _LOGIN = "analyst_test_login"
 _PASSWORD = "analyst-test-only"
@@ -94,6 +97,28 @@ def login(login_url: str) -> Iterator[psycopg.Connection[tuple[Any, ...]]]:
         conn.close()
 
 
+@pytest.fixture()
+def past_the_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Step past the plan check, to reach the wall behind it."""
+    monkeypatch.setattr(runner, "_check_plan", lambda conn, sql: None)
+
+
+@pytest.fixture(scope="module")
+def mart(_pg_session: psycopg.Connection, login_url: str) -> Iterator[None]:
+    """An empty table named like a mart: the test database has no dbt build.
+
+    Plain `create` fails if a real mart is there, and then nothing is dropped.
+    """
+    cur = _pg_session.cursor()
+    cur.execute("create table marts.mart_threat_tags (tag text, pulse_count bigint)")
+    cur.execute('create index "Tag(1)" on marts.mart_threat_tags (tag)')
+    try:
+        cur.execute("grant select on marts.mart_threat_tags to analyst_ro")
+        yield
+    finally:
+        cur.execute("drop table marts.mart_threat_tags")
+
+
 def _usable(conn: psycopg.Connection[tuple[Any, ...]]) -> None:
     assert conn.info.transaction_status is TransactionStatus.IDLE
     assert runner.run(conn, "select 1").rows == [(1,)]
@@ -139,6 +164,7 @@ def test_two_statements_fail_at_the_server(login: psycopg.Connection[tuple[Any, 
     _usable(login)
 
 
+@pytest.mark.usefixtures("past_the_plan")
 def test_pg_sleep_past_the_timeout_is_cancelled(
     monkeypatch: pytest.MonkeyPatch, login: psycopg.Connection[tuple[Any, ...]]
 ) -> None:
@@ -149,6 +175,7 @@ def test_pg_sleep_past_the_timeout_is_cancelled(
     _usable(login)
 
 
+@pytest.mark.usefixtures("past_the_plan")
 @pytest.mark.parametrize(
     "sql",
     [
@@ -200,6 +227,7 @@ def test_a_result_within_the_cap_is_not_cut(login: psycopg.Connection[tuple[Any,
     assert (empty.columns, empty.rows, empty.cut) == ((), [], False)
 
 
+@pytest.mark.usefixtures("past_the_plan")
 @pytest.mark.parametrize(
     ("repeatable_read", "isolation"), [(False, "read committed"), (True, "repeatable read")]
 )
@@ -217,3 +245,444 @@ def test_the_transaction_is_read_only_with_its_local_limits(
     # SET LOCAL ends with the rollback.
     row = login.execute("select current_setting('statement_timeout')").fetchone()
     assert row == ("0",)
+
+
+# --- the plan check -------------------------------------------------------------------
+
+_SETTING = "unnest(array['session_authorization'])"
+
+
+@pytest.mark.usefixtures("mart")
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        # Texts an earlier guard accepted. Each calls a function, or reads a catalog, that
+        # sqlglot's tree doesn't show.
+        pytest.param(
+            "select ts_stat.ts_stat from cast(jsonb_array_elements_text("
+            """'["select to_tsvector(rolname::text) from pg_catalog.pg_roles"]'::jsonb) as text) """
+            "ts_stat",
+            "function not allowed: ts_stat",
+            id="ts_stat-behind-a-cast",
+        ),
+        pytest.param(
+            "select current_setting.current_setting from cast(jsonb_array_elements_text("
+            """'["session_authorization"]'::jsonb) as text) current_setting""",
+            "function not allowed: current_setting",
+            id="current_setting-behind-a-cast",
+        ),
+        pytest.param(
+            f"select asof.current_setting from {_SETTING} asof join (select 1) z on true",
+            "function not allowed: current_setting",
+            id="asof",
+        ),
+        pytest.param(
+            f"select semi.current_setting from {_SETTING} semi "
+            "join (select 'session_authorization' as semi) z using (semi)",
+            "function not allowed: current_setting",
+            id="semi",
+        ),
+        pytest.param(
+            f"select anti.current_setting from (select 1) q "
+            f"join ({_SETTING} anti join (select 1) z on true) on true",
+            "function not allowed: current_setting",
+            id="anti",
+        ),
+        pytest.param(
+            "with b as (select 1 as a) select (select mart_threat_tags.current_setting "
+            "from marts.mart_threat_tags straight_join (b) limit 1) "
+            f"from {_SETTING} mart_threat_tags",
+            "function not allowed: current_setting",
+            id="straight_join",
+        ),
+        pytest.param(
+            "select asof.pg_advisory_lock from generate_series(7, 7) asof cross join (select 1) z",
+            "function not allowed: pg_advisory_lock",
+            id="asof-cross",
+        ),
+        pytest.param(
+            f"select semi.current_setting from {_SETTING} semi union select 'a'",
+            "function not allowed: current_setting",
+            id="semi-union",
+        ),
+        pytest.param(
+            "select * from ((select 1 as a from generate_series(1, 1) g) "
+            "order by g.pg_sleep is null) s",
+            "function not allowed: pg_sleep",
+            id="order-by-after-a-parenthesized-query",
+        ),
+        pytest.param(
+            "select exists((select 1 from unnest(array["
+            "'select to_tsvector(rolname::text) from pg_catalog.pg_roles']) g) "
+            "order by g.ts_stat is null)",
+            "function not allowed: ts_stat",
+            id="order-by-in-exists",
+        ),
+        pytest.param(
+            "select rolname from pg_roles where 1 = (with pg_roles as (select 1) (select 1) limit 1)",
+            "table not allowed: pg_catalog.pg_authid",
+            id="pg_roles-behind-an-inner-cte",
+        ),
+        pytest.param(
+            "select name from pg_settings "
+            "where 1 = (with pg_settings as (select 1) (select 1) limit 1)",
+            "function not allowed: pg_show_all_settings",
+            id="pg_settings-behind-an-inner-cte",
+        ),
+        pytest.param(
+            "select tag is normalized from marts.mart_threat_tags",
+            "syntax not allowed: NFC",
+            id="is-normalized",
+        ),
+        pytest.param(
+            "select tag::xml is document from marts.mart_threat_tags",
+            "cast not allowed: xml",
+            id="is-document",
+        ),
+        # A table, a function in each place a plan keeps an expression, and a cast.
+        pytest.param(
+            f"select x from {_PROBE}", f"table not allowed: {_PROBE}", id="a-table-in-marts"
+        ),
+        pytest.param(
+            f"insert into {_PROBE} values (1)", f"table not allowed: {_PROBE}", id="an-insert"
+        ),
+        pytest.param(
+            "select 1 from marts.mart_threat_tags where tag = current_setting('port')",
+            "function not allowed: current_setting",
+            id="in-a-filter",
+        ),
+        pytest.param(
+            "select 1 from marts.mart_threat_tags order by md5(tag)",
+            "function not allowed: md5",
+            id="in-a-sort-key",
+        ),
+        pytest.param(
+            "select * from regexp_split_to_table('a b', ' ')",
+            "function not allowed: regexp_split_to_table",
+            id="in-from",
+        ),
+        pytest.param(
+            "select 1 where current_setting('port') = '1'",
+            "function not allowed: current_setting",
+            id="in-a-one-time-filter",
+        ),
+        pytest.param(
+            """select "initcap"(tag) from marts.mart_threat_tags""",
+            "function not allowed: initcap",
+            id="quoted",
+        ),
+        pytest.param("select current_user", "syntax not allowed: CURRENT_USER", id="current_user"),
+        pytest.param(
+            "select * from current_schema", "syntax not allowed: CURRENT_SCHEMA", id="value-in-from"
+        ),
+        pytest.param(
+            "select tag::regclass from marts.mart_threat_tags",
+            "cast not allowed: regclass",
+            id="a-cast",
+        ),
+        pytest.param(
+            "select tag::name[] from marts.mart_threat_tags order by tag::regproc",
+            "cast not allowed: regproc",
+            id="a-cast-after-an-array-type",
+        ),
+        pytest.param(
+            "select tag::jsonpath from marts.mart_threat_tags",
+            "cast not allowed: jsonpath",
+            id="a-type-that-starts-like-an-allowed-one",
+        ),
+    ],
+)
+def test_a_plan_that_shows_more_than_the_guard_allows_is_refused(
+    login: psycopg.Connection[tuple[Any, ...]], sql: str, reason: str
+) -> None:
+    with pytest.raises(runner.PlanRefused) as refused:
+        runner.run(login, sql)
+    assert str(refused.value) == f"plan: {reason}"
+    _usable(login)
+
+
+def test_a_table_named_like_a_mart_in_another_schema_is_refused(
+    login: psycopg.Connection[tuple[Any, ...]], _pg_session: psycopg.Connection
+) -> None:
+    _pg_session.execute("create table public.mart_threat_tags (tag text)")
+    try:
+        _pg_session.execute("grant select on public.mart_threat_tags to analyst_ro")
+        with pytest.raises(
+            runner.PlanRefused, match=r"^plan: table not allowed: public\.mart_threat_tags$"
+        ):
+            runner.run(login, "select tag from public.mart_threat_tags")
+    finally:
+        _pg_session.execute("drop table public.mart_threat_tags")
+
+
+def test_a_refused_query_never_ran(
+    login: psycopg.Connection[tuple[Any, ...]], _pg_session: psycopg.Connection
+) -> None:
+    # A session-level advisory lock outlives the rollback.
+    with pytest.raises(runner.PlanRefused):
+        runner.run(login, "select pg_advisory_lock(7)")
+    locks = _pg_session.execute(
+        "select count(*) from pg_locks where locktype = 'advisory' and pid = %s",
+        (login.info.backend_pid,),
+    ).fetchone()
+    assert locks == (0,)
+
+
+@pytest.mark.usefixtures("mart")
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A name in a string, a quoted alias or a column is no call.
+        pytest.param(
+            """select 'pg_sleep(1)' as "pg_sleep(1)", 'it''s current_setting(1)' as b""",
+            id="in-a-string",
+        ),
+        pytest.param(
+            """select t."pg_sleep(" from (select tag as "pg_sleep(" from """
+            """marts.mart_threat_tags offset 0) t where t."pg_sleep(" <> 'x::regclass'""",
+            id="quoted-column",
+        ),
+        pytest.param(
+            """select "pg_sleep(1)".tag from marts.mart_threat_tags "pg_sleep(1)" """
+            """order by "pg_sleep(1)".pulse_count""",
+            id="quoted-alias",
+        ),
+        pytest.param(
+            """with "Pg_Sleep(1)" as materialized (select 1 as "CURRENT_USER") """
+            """select a."CURRENT_USER" from "Pg_Sleep(1)" a, "Pg_Sleep(1)" b""",
+            id="quoted-cte",
+        ),
+        pytest.param(
+            """select "current_user", pg_sleep from """
+            """(select tag as "current_user", tag as pg_sleep from marts.mart_threat_tags) t""",
+            id="plain-column",
+        ),
+        # Postgres's own syntax for what the guard allows.
+        pytest.param(
+            "select tag from marts.mart_threat_tags where tag not in ('a', 'b') or "
+            "(tag = 'a') is false or (tag = 'b') is true order by tag nulls first, pulse_count desc nulls last",
+            id="or-all-false-nulls",
+        ),
+        pytest.param(
+            "select case tag = 'a' when 'true' then 1 end, pulse_count::numeric(10, 2), "
+            "tag::varchar(3)[] from marts.mart_threat_tags",
+            id="case-and-type-modifiers",
+        ),
+        pytest.param(
+            "select tag::smallint, tag::integer, tag::bigint, tag::numeric, tag::real, "
+            "tag::double precision, pulse_count::text, tag::varchar, tag::boolean, tag::date, "
+            "tag::timestamp, tag::timestamptz(3), tag::interval, tag::json, tag::jsonb, "
+            "'2026-01-01'::text::date from marts.mart_threat_tags",
+            id="every-cast",
+        ),
+        pytest.param(
+            "select case when pulse_count > 1 then (tag, 1) end, length('a', 'UTF8') || tag, count(null) over () "
+            "from marts.mart_threat_tags",
+            id="types-postgres-gives-a-literal",
+        ),
+        pytest.param(
+            "select trim(leading 'a' from tag), substring(tag from 2 for 3), "
+            "substring(tag, tag, 'a'), position('a' in tag), extract(year from now()), "
+            "row(tag, 1) < row('a', pulse_count), concat(null, tag), greatest(tag, 'a'), "
+            "least(tag, 'a'), nullif(tag, 'a'), "
+            "json_extract_path(tag::json, tag, 'b'), current_timestamp(3), current_date "
+            "from marts.mart_threat_tags",
+            id="functions-with-their-own-syntax",
+        ),
+        pytest.param(
+            "select tag, (select max(u.tag) from marts.mart_threat_tags u where u.tag < t.tag), "
+            "tag in (select tag from marts.mart_threat_tags), array(select t.tag), "
+            "exists(select 1 from marts.mart_threat_tags u where u.tag < t.tag) is null, "
+            "count(distinct tag) filter (where tag > 'a'), "
+            "percentile_cont(0.5) within group (order by pulse_count), "
+            "row_number() over (partition by tag order by tag) "
+            "from marts.mart_threat_tags t group by tag, pulse_count",
+            id="subqueries-aggregates-and-windows",
+        ),
+        pytest.param(
+            "select coalesce(t, null) from marts.mart_threat_tags t", id="a-row-of-a-mart"
+        ),
+    ],
+)
+def test_a_plan_with_only_what_the_guard_allows_is_accepted(
+    login: psycopg.Connection[tuple[Any, ...]], sql: str
+) -> None:
+    runner.run(login, sql)
+    _usable(login)
+
+
+@pytest.mark.usefixtures("mart")
+@pytest.mark.parametrize(
+    ("settings", "sql", "shown"),
+    [
+        # Postgres plans a big mart's sum in parallel by default, and an empty one's not.
+        pytest.param(
+            "set parallel_setup_cost = 0; set parallel_tuple_cost = 0;"
+            " set min_parallel_table_scan_size = 0",
+            "select sum(pulse_count) from marts.mart_threat_tags",
+            "PARTIAL sum(pulse_count)",
+            id="parallel-aggregate",
+        ),
+        pytest.param(
+            "set enable_seqscan = off; set enable_bitmapscan = off",
+            "select tag from marts.mart_threat_tags where tag > 'a' order by tag desc",
+            "Backward",
+            id="index-scan",
+        ),
+        pytest.param(
+            "set enable_hashjoin = off; set enable_nestloop = off",
+            "select t.tag from marts.mart_threat_tags t join marts.mart_threat_tags u using (tag)",
+            "Merge Cond",
+            id="merge-join",
+        ),
+        pytest.param(
+            "set enable_hashagg = off",
+            "select tag from marts.mart_threat_tags except all select 'a'",
+            "Except All",
+            id="set-operation",
+        ),
+    ],
+)
+def test_every_shape_of_plan_is_read(
+    login: psycopg.Connection[tuple[Any, ...]], settings: str, sql: str, shown: str
+) -> None:
+    login.execute(settings)
+    plan = login.execute(f"explain (verbose, format json) {sql}").fetchone()
+    assert shown in str(plan)
+    runner.run(login, sql)
+
+
+_CALL_COLUMNS = (
+    "'a'::text as tag, 1::bigint as pulse_count, true as in_kev, "
+    "timestamp '2026-01-02 03:04' as created, '[{\"a\": 1}]'::jsonb as top_types"
+)
+
+
+@pytest.mark.parametrize("call", _FULL_CALLS.values(), ids=_FULL_CALLS.keys())
+def test_the_plan_of_every_allowed_function_is_accepted(
+    login: psycopg.Connection[tuple[Any, ...]], call: str
+) -> None:
+    # OFFSET 0 keeps Postgres from working the call out while planning.
+    checked = guard.check(f"select {call} from (select {_CALL_COLUMNS} offset 0) t")
+    assert isinstance(checked, guard.Checked)
+    try:
+        with runner.transaction(login):
+            runner._check_plan(login, checked.sql)
+    except runner.QueryFailed as error:
+        # A name or argument types Postgres doesn't have: it can't plan the call.
+        assert error.sqlstate == "42883"
+
+
+@pytest.mark.usefixtures("mart")
+def test_every_function_that_takes_a_whole_row_is_accepted(
+    login: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    names = login.execute(
+        "select distinct proname from pg_proc where pronamespace = 'pg_catalog'::regnamespace"
+        " and (pronargs = 1 or provariadic <> 0) order by proname"
+    ).fetchall()
+    taken, refused = set(), []
+    for (name,) in names:
+        try:
+            with runner.transaction(login):
+                runner._check_plan(login, f'select t."{name}" from marts.mart_threat_tags t')
+            taken.add(name)
+        except runner.PlanRefused:
+            refused.append(name)
+        except runner.QueryFailed:
+            pass  # not a function of a row
+    assert refused == []
+    assert {"pg_typeof", "row_to_json", "count", "concat"} <= taken
+
+
+@pytest.mark.usefixtures("mart")
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # The guard refuses each of these; a plan doesn't show the call (runner.py's docstring).
+        pytest.param("select initcap('a')", id="immutable-function-of-constants"),
+        pytest.param("select 1 limit length(current_setting('port'))", id="limit"),
+        pytest.param("select 1 offset length(current_setting('port'))", id="offset"),
+        pytest.param("select * from (values (current_setting('port')), ('b')) v", id="values"),
+        pytest.param(
+            "select sum(pulse_count) over (order by tag rows length(current_setting('port')) "
+            "preceding) from marts.mart_threat_tags",
+            id="window-frame",
+        ),
+        pytest.param("select tag ^@ 'a' from marts.mart_threat_tags", id="operator"),
+        pytest.param(
+            "select textanycat(tag, 1) from marts.mart_threat_tags",
+            id="function-postgres-writes-as-an-operator",
+        ),
+        # Postgres leaves this one out, and doesn't run it.
+        pytest.param("with c as (select pg_sleep(60)) select 1", id="unread-cte"),
+    ],
+)
+def test_what_a_plan_does_not_show_is_left_to_the_guard(
+    login: psycopg.Connection[tuple[Any, ...]], sql: str
+) -> None:
+    assert isinstance(guard.check(sql), guard.Refusal)
+    runner.run(login, sql)
+
+
+@pytest.mark.usefixtures("mart")
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param("select 1 limit (select count(*) from pg_roles)", id="limit"),
+        pytest.param(
+            "select * from (values ((select count(*) from pg_roles)), (2)) v", id="values"
+        ),
+        pytest.param(
+            "select sum(pulse_count) over (order by tag rows "
+            "(select count(*) from pg_roles) preceding) "
+            "from marts.mart_threat_tags",
+            id="window-frame",
+        ),
+    ],
+)
+def test_a_table_read_by_a_subquery_shows_everywhere(
+    login: psycopg.Connection[tuple[Any, ...]], sql: str
+) -> None:
+    with pytest.raises(runner.PlanRefused, match=r"table not allowed: pg_catalog\.pg_authid$"):
+        runner.run(login, sql)
+
+
+def test_the_plan_is_made_under_the_query_s_limits(
+    login: psycopg.Connection[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, limits = runner._check_plan, []
+
+    def check_plan(conn: psycopg.Connection[tuple[Any, ...]], sql: str) -> None:
+        limits.append(
+            conn.execute(
+                "select current_setting('transaction_read_only'),"
+                " current_setting('statement_timeout'), current_setting('search_path')"
+            ).fetchone()
+        )
+        real(conn, sql)
+
+    monkeypatch.setattr(runner, "_check_plan", check_plan)
+    assert runner.run(login, "select 1").rows == [(1,)]
+    assert limits == [("on", "5s", "pg_catalog")]
+
+
+def test_the_plan_is_asked_for_in_one_statement(
+    login: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    # The simple protocol would run the second one: EXPLAIN covers only the first.
+    with pytest.raises(runner.QueryFailed) as failed, runner.transaction(login):
+        runner._check_plan(login, "select 1; select 2")
+    assert failed.value.sqlstate == "42601"
+    _usable(login)
+
+
+def test_a_function_outside_pg_catalog_is_refused() -> None:
+    # Postgres writes a function that search_path (pg_catalog) doesn't have with its schema.
+    with pytest.raises(runner.PlanRefused, match=r"^plan: function not allowed: marts\.lower$"):
+        runner._check_shown("marts.lower(t.tag)")
+
+
+def test_a_plan_text_the_check_cannot_read_is_refused() -> None:
+    with pytest.raises(runner.PlanRefused, match=r"^plan: cannot read: 'a$"):
+        runner._check_shown("lower(t.tag) || 'a")

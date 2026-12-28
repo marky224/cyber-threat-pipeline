@@ -117,6 +117,9 @@ def _renderings(
         except runner.QueryFailed as error:
             failures.append(f"{q.id}: {error.sqlstate}: {error.message}")
             continue
+        except runner.PlanRefused as refused:
+            failures.append(f"{q.id}: refused: {refused}")
+            continue
         if rendering is None or rendering.cut:
             failures.append(f"{q.id}: a result is cut at the row cap")
             continue

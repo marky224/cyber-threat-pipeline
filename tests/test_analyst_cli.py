@@ -71,7 +71,7 @@ class _World:
     def __init__(self) -> None:
         self.replies: list[str] = []
         self.result = runner.Result(columns=("tag",), rows=[("ransomware",)], cut=False)
-        self.failure: runner.QueryFailed | None = None
+        self.failure: runner.QueryFailed | runner.PlanRefused | None = None
         self.events: list[str] = []
         self.urls: list[str] = []
         self.ran: list[str] = []
@@ -182,6 +182,19 @@ def test_a_query_error_prints_its_sqlstate(
     assert code == 1
     assert "Query error: 42703: column x does not exist" in out
     assert world.events.count("llm") == 1
+
+
+def test_a_plan_refusal_prints_like_the_guard_s(
+    world: _World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.replies = [f"```sql\nselect '{_ESC}' as a\n```"]
+    world.failure = runner.PlanRefused(f"plan: function not allowed: {_ESC}")
+    code, out = _ask(capsys)
+    assert code == 1
+    assert f"Refused: plan: function not allowed: {_ESCAPED}\n" in out
+    assert f"The model's SQL:\nselect '{_ESCAPED}' as a\n" in out
+    assert "Query error" not in out and "\x1b" not in out
+    assert world.events == ["connect", "check", "llm", "run"]
 
 
 def test_a_timeout_says_it_was_cancelled(world: _World, capsys: pytest.CaptureFixture[str]) -> None:

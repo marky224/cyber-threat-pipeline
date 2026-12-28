@@ -30,19 +30,30 @@ stage does; `ask` and the eval never open `NEON_DATABASE_URL`.
 1. **The role.** Of the pipeline's schemas, `analyst_ro` can read only the 11
    mart models: no USAGE on `raw` or `pipeline`, and no grant on the staging or
    intermediate relations dbt also builds into `marts`. Postgres's system
-   catalogs stay readable to every role, as they always are; the guard checks
-   that every table an accepted query reads is one of the 11 marts. The runner
-   refuses a session that isn't a member of `analyst_ro`, or that can use `raw`
-   or `pipeline`.
+   catalogs stay readable to every role, as they always are; keeping a query off
+   them is the other two walls' job. The runner refuses a session that isn't a
+   member of `analyst_ro`, or that can use `raw` or `pipeline`.
 2. **The guard** (`guard.py`). One statement, and a query; only allow-listed
    syntax, functions and casts; only the 11 marts; no E'' or U&'' strings. It
    renders its own tree back to SQL with every table written `marts.<name>`
    and the outer LIMIT capped at 1,001, checks that rendering again, and the
-   runner executes only that.
+   runner executes only that. The guard reads the query as its SQL parser does,
+   which isn't always how Postgres does, so the third wall asks Postgres.
 3. **The transaction** (`runner.py`). One `READ ONLY` transaction with a 5 s
    statement timeout, sent by the extended protocol (one command only), read
    as a stream that stops after 1,001 rows, then rolled back. No model call
-   happens inside it.
+   happens inside it. Before the rendering runs, Postgres plans it there
+   (`EXPLAIN`, which doesn't run it), and the runner refuses it if the plan
+   shows a table that isn't one of the 11 marts, or a function or cast that
+   isn't on the runner's list.
+
+   A plan doesn't show everything. For these, the guard alone decides:
+   - a function Postgres works out while planning: an immutable one of
+     constants, which by Postgres's definition reads no table;
+   - a function in a `LIMIT` or `OFFSET` count, in a window frame's bounds, or in
+     a `VALUES` list of several rows (a table that a subquery reads there does
+     show);
+   - an operator, or a function Postgres rewrites as one.
 
 Every model-written string and every value is printed with control characters
 escaped.
@@ -101,9 +112,9 @@ explanation or judge) scores 100%.
 
 ## Exit codes
 
-- `ask`: `0` an answer was printed · `1` the guard refused the query, the
-  model replied `CANNOT_ANSWER`, or the query failed, a connection lost during
-  it included.
+- `ask`: `0` an answer was printed · `1` the guard or the plan check refused the
+  query, the model replied `CANNOT_ANSWER`, or the query failed, a connection
+  lost during it included.
 - `analyst-eval`: `0` once the run completes, whatever the accuracy.
 - `analyst-check`: `0` every check passed · `1` one failed (each is printed),
   a gold query the guard refuses included.

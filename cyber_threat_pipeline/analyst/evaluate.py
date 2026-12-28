@@ -8,8 +8,8 @@ takes each gold question in order:
    SQL block, or a refused query fails the question;
 3. the gold query's rendering, then the model's, in one ``READ ONLY REPEATABLE
    READ`` transaction, gold first, so both see one snapshot and one ``now()``.
-   A Postgres error, a timeout, or a model result cut at the row cap fails the
-   question; otherwise ``compare`` decides (column names ignored, rows in order
+   A plan the runner refuses, a Postgres error, a timeout, or a model result cut
+   at the row cap fails the question; otherwise ``compare`` decides (column names ignored, rows in order
    only for an ordered question, numbers within the question's tolerance);
 4. after the rollback, the explanation call and its judge, when the run has
    them. The gold-echo run has neither.
@@ -212,7 +212,7 @@ def _answer(
 
     gold: runner.Result | None = None
     model: runner.Result | None = None
-    error: runner.QueryFailed | None = None
+    error: runner.QueryFailed | runner.PlanRefused | None = None
     try:
         with runner.transaction(conn, repeatable_read=True) as read:
             gold = read(gold_checked.sql)
@@ -220,7 +220,7 @@ def _answer(
             # the rest of the query), and a cut gold result fails the question anyway.
             if not gold.cut:
                 model = read(checked.sql)
-    except runner.QueryFailed as failed:
+    except (runner.QueryFailed, runner.PlanRefused) as failed:
         error = failed
     # The transaction is closed: every model call below runs outside it.
     explanation, score = _explain(q, checked.sql, model, explain, judge, calls)
@@ -279,7 +279,9 @@ def _explain(
     return call.completion.text, (score.supported, score.total)
 
 
-def _query_error(error: runner.QueryFailed) -> str:
+def _query_error(error: runner.QueryFailed | runner.PlanRefused) -> str:
+    if isinstance(error, runner.PlanRefused):
+        return f"refused: {error}"
     if error.timed_out:
         return f"timeout (cancelled after {runner.STATEMENT_TIMEOUT})"
     return f"error: {error.sqlstate}: {error.message}"

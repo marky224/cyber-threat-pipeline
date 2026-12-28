@@ -291,6 +291,28 @@ def test_a_refusal_or_error_fails_the_question(
     assert answer.reason.startswith(reason)
 
 
+def test_a_plan_refusal_fails_the_question(
+    conn: psycopg.Connection[tuple[Any, ...]],
+    gold: list[evaluate.GoldQuestion],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The plan check knows no function here, so it refuses every generate_series.
+    monkeypatch.setattr(runner, "_PLAN_FUNCTIONS", frozenset())
+    refused = "refused: plan: function not allowed: generate_series"
+    result = evaluate.evaluate(
+        conn,
+        gold,
+        provider="grok",
+        write_sql=lambda q: _completion("```sql\nselect g from generate_series(1, 2) g\n```"),
+    )
+    assert [(a.passed, a.reason) for a in result.answers] == [
+        (False, f"gold query failed: {refused}"),  # q01's gold query calls it too
+        (False, refused),
+    ]
+    assert evaluate.summary(result)["passed"] == 0
+    assert check._renderings(conn, gold) == [f"q01: {refused}"]
+
+
 def test_a_model_result_cut_at_the_cap_fails(
     conn: psycopg.Connection[tuple[Any, ...]], gold: list[evaluate.GoldQuestion]
 ) -> None:
