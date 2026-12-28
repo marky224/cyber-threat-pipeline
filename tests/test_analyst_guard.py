@@ -906,6 +906,11 @@ def test_column_of_a_function_in_from_is_accepted(sql: str) -> None:
             "set operation not allowed: LEFT INTERSECT",
             id="left-intersect",
         ),
+        pytest.param(
+            "select tag from marts.mart_threat_tags where true straight_join union select 'a'",
+            "set operation not allowed: STRAIGHT_JOIN UNION",
+            id="straight_join-union",
+        ),
         # A set operation is refused after a word that Postgres does have before JOIN too.
         pytest.param(
             "select 1 inner union select 2",
