@@ -121,10 +121,11 @@ The rules, in order:
    ``f(g)``, with the function's value as the argument, so
    ``select g.pg_sleep from generate_series(1, 9) g`` sleeps. Its columns are
    those Postgres gives it (``_FROM_COLUMNS``, or one named like its alias, and
-   ``ordinality``), renamed from the first one on by its alias list. Names are
-   looked up as Postgres does, from the column's own query outwards; where the
-   guard can't tell whether the qualifier names the function, the function must
-   have the column too. The columns of a row (``unnest`` of an array of a mart's
+   ``ordinality``), renamed from the first one on by its alias list. They are the
+   same through a cast to the type the function returns, which Postgres drops.
+   Names are looked up as Postgres does, from the column's own query outwards;
+   where the guard can't tell whether the qualifier names the function, the
+   function must have the column too. The columns of a row (``unnest`` of an array of a mart's
    rows) aren't in the query, so naming one is refused.
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit
@@ -1091,7 +1092,14 @@ def _check_function_columns(tree: exp.Expr) -> None:
 
 def _from_function(item: exp.Expr) -> _FromFunction:
     function = item.this if isinstance(item, (exp.Table, exp.Lateral)) else item
-    written = function.sql(dialect=_DIALECT).partition("(")[0].strip('"').lower()
+    # Postgres drops a cast to the type a function already returns, and then reads the
+    # function's own columns. The functions in _FROM_COLUMNS take no other cast in FROM.
+    called = function
+    while isinstance(called, (exp.Cast, exp.Paren)) and isinstance(
+        called.this, (exp.Func, exp.Paren)
+    ):
+        called = called.this
+    written = called.sql(dialect=_DIALECT).partition("(")[0].strip('"').lower()
     alias = _cut(item.alias)
     # Postgres names trim btrim, ltrim or rtrim, and a cast after its operand or type.
     name = alias or (None if isinstance(function, (exp.Trim, exp.Cast)) else written)

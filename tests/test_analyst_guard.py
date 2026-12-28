@@ -599,6 +599,26 @@ _WIDE = "\u00e9" * 31  # 62 bytes
             f"{_WIDE}\u00e9.pg_sleep",
             id="long-names-of-two-byte-letters",
         ),
+        # Postgres drops a cast to the type the function already returns: the column is
+        # still value, and the alias is the call.
+        pytest.param(
+            "select ts_stat.ts_stat from cast(jsonb_array_elements_text("
+            """'["select to_tsvector(rolname::text) from pg_catalog.pg_roles"]'::jsonb) as text) """
+            "ts_stat",
+            "ts_stat.ts_stat",
+            id="ts_stat-behind-a-cast-to-its-own-type",
+        ),
+        pytest.param(
+            "select current_setting.current_setting from cast(jsonb_array_elements_text("
+            """'["session_authorization"]'::jsonb) as text) current_setting""",
+            "current_setting.current_setting",
+            id="current_setting-behind-a-cast-to-its-own-type",
+        ),
+        pytest.param(
+            "select e.e from cast(cast((jsonb_array_elements('[1]'::jsonb)) as jsonb) as jsonb) e",
+            "e.e",
+            id="behind-two-casts-and-parentheses",
+        ),
         # A row type's columns aren't in the query, so they are refused as well.
         pytest.param(
             "select u.tag from unnest(array(select t from marts.mart_threat_tags t)) u",
@@ -708,6 +728,18 @@ def test_function_call_written_as_a_column_is_refused(sql: str, column: str) -> 
         pytest.param(
             "SELECT (SELECT MAX(u.y) FROM UNNEST(ARRAY[u.x]) AS u(y)) FROM UNNEST(ARRAY['a']) AS u(x)",
             id="function-that-hides-a-function",
+        ),
+        pytest.param(
+            "SELECT e.value, e.ordinality FROM CAST(JSONB_ARRAY_ELEMENTS_TEXT("
+            "CAST('[1]' AS JSONB)) AS TEXT) WITH ORDINALITY AS e",
+            id="value-behind-a-cast",
+        ),
+        pytest.param(
+            "SELECT u.u FROM CAST(UNNEST(ARRAY['a']) AS TEXT) AS u", id="the-alias-behind-a-cast"
+        ),
+        pytest.param(
+            "SELECT c.c FROM (SELECT 'x' AS jsonb_each) AS q, CAST(jsonb_each AS TEXT) AS c",
+            id="cast-of-a-column-named-like-a-function",
         ),
     ],
 )
