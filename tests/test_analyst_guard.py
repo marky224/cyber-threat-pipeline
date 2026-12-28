@@ -957,6 +957,34 @@ def test_exists_of_one_query_is_accepted(query: str) -> None:
     assert _accepted(f"select exists({query})").sql == f"SELECT EXISTS({query}) {_CAPPED}"
 
 
+@pytest.mark.parametrize("word", ["normalized", "nfc normalized", "document", "1", "'t'", '"true"'])
+@pytest.mark.parametrize("operator", ["is", "is not"])
+def test_word_after_is_that_is_no_truth_value_is_refused(operator: str, word: str) -> None:
+    assert _reason(f"select tag {operator} {word} from marts.mart_threat_tags") == (
+        "only NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM may follow IS"
+    )
+
+
+@pytest.mark.parametrize(
+    ("condition", "rendering"),
+    [
+        ("tag is null", "tag IS NULL"),
+        ("tag is not null", "tag IS NOT NULL"),
+        ("tag isnull", "tag IS NULL"),
+        ("tag notnull", "tag IS NOT NULL"),
+        ("(tag = 'a') is true", "(tag = 'a') IS TRUE"),
+        ("(tag = 'a') is not false", "NOT (tag = 'a') IS FALSE"),
+        ("(tag = 'a') is unknown", "(tag = 'a') IS NULL"),
+        ("(tag = 'a') is not unknown", "(tag = 'a') IS NOT NULL"),
+        ("tag is distinct from 'a'", "tag IS DISTINCT FROM 'a'"),
+        ("tag is not distinct from 'a'", "tag IS NOT DISTINCT FROM 'a'"),
+    ],
+)
+def test_truth_value_after_is_is_accepted(condition: str, rendering: str) -> None:
+    sql = f"select {condition} from marts.mart_threat_tags"
+    assert _accepted(sql).sql == f"SELECT {rendering} FROM marts.mart_threat_tags {_CAPPED}"
+
+
 @pytest.mark.parametrize("name", ["arg_min", "min_by", "argmin"])
 @pytest.mark.parametrize(
     "arguments",
