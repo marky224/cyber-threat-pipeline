@@ -368,6 +368,14 @@ def test_function_where_a_table_name_part_goes_is_refused(sql: str, reason_name:
             "table not allowed: pg_roles",
             id="cte-of-an-inner-query-in-a-cte-of-its-name",
         ),
+        # b's own WITH is inside a, which still doesn't see the pg_roles defined after it.
+        pytest.param(
+            "with a as (with b as (select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)) select * from b), "
+            "pg_roles as (select 1) select * from a",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-in-a-cte-of-another-cte-s-with",
+        ),
     ],
 )
 def test_search_path_and_cte_tricks_are_refused(sql: str, reason: str) -> None:
