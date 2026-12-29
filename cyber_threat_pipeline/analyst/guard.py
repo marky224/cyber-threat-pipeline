@@ -41,8 +41,12 @@ The rules, in order:
    (``values ('a'), where ('b')`` becomes ``VALUES ('a') WHERE ('b')``, and
    ``values ('a'), ('b') fetch`` returns one row). So is a comma after a
    LIMIT's count, at the LIMIT's own depth: Postgres rejects ``limit 1, 2``,
-   and sqlglot runs a query's as ``LIMIT 2 OFFSET 1``. That one is checked
-   after rule 8, so a reason the rendering gives comes first.
+   and sqlglot runs a query's as ``LIMIT 2 OFFSET 1``. So is a comma after an
+   OFFSET or FETCH count directly inside ``array(...)`` or ``in (...)``, which
+   Postgres rejects too: in an array sqlglot drops the comma and what follows it,
+   a table's name included. At a query's own level sqlglot reads that comma as a
+   join, whose tables rule 7 checks. Both are checked after rule 8, so a reason
+   the rendering gives comes first.
    The pipe operator ``|>`` is refused: Postgres has none, and sqlglot folds
    the query before it into a CTE and drops what the pipe's SELECT reads.
 4. Every node's class must be on an allow-list, so writes, DDL, SELECT INTO,
@@ -52,9 +56,26 @@ The rules, in order:
    A number must be plain decimal, read from the text's tokens: Postgres 16 and
    later read ``0x1F``, ``0o17`` and ``1_000`` as numbers and 15 rejects them,
    as both reject ``2days``, while sqlglot writes ``0o17`` as ``0 AS o17``.
+   An empty JSON key (``j -> ''``, ``j ->> ''``, or one in json_extract_path)
+   is refused: sqlglot drops it as it writes, so ``j -> ''`` would return
+   ``j`` itself. So is an array that starts with a query, unless it is
+   ``array(query)`` with nothing after the query: sqlglot writes every one as
+   ``ARRAY(query)``, so ``array[(select 1), 2]`` would return ``{1}``, and
+   ``array[(select 1 where false)]`` ``{}`` instead of ``{NULL}``. That one is
+   checked after rule 8, like rule 3's commas. ``exists(...)`` must hold one
+   query: sqlglot reads ``exists((select ...) order by x)`` as a call whose
+   argument is the query. After IS or IS NOT, only NULL, TRUE, FALSE, UNKNOWN and
+   DISTINCT FROM are allowed: sqlglot reads any other word there as a column,
+   while ``x is normalized`` and ``x is document`` run a function.
 5. A typed function must be on ``_FUNCTIONS``, and an ``Anonymous`` one's
    lower-cased name on ``_FUNCTION_NAMES``. A schema-qualified function call is
-   refused. A function in FROM is checked here, as a function. A call may have
+   refused. A function in FROM is checked here, as a function. The names in
+   ``_ROLE_NAMES`` are functions that Postgres calls with no parentheses, and
+   each returns the login's role; sqlglot reads some of them as a column, and
+   any of them in FROM as a table, so a CTE named ``"user"`` would let ``from
+   user`` through. Unquoted, they are refused in the text's tokens wherever they
+   aren't a name: a column's label (``1 as user``) or the word after a dot
+   (``t.user``). A quoted ``"user"`` is always a name. A call may have
    no more arguments than Postgres takes (``_MAX_ARGUMENTS``), counted on the
    text's tokens: sqlglot 30.40.0 drops surplus ones as it parses, so the tree
    doesn't have them. The rendering would be another query than the model's,
@@ -91,12 +112,37 @@ The rules, in order:
    and it drops json's modifier as it parses.
 7. Identifiers are first normalized the way Postgres folds them (unquoted names
    to lower case; quoted ones stay as written), so sqlglot's scope analysis
-   matches a CTE reference the way Postgres does. Every table that isn't a CTE
-   reference must be one of the 11 marts, written ``marts.<name>`` or
+   compares a CTE reference's name the way Postgres does. A table is a CTE
+   reference only where a WITH around it defines its name, before it unless the
+   WITH is RECURSIVE: when a clause follows a parenthesized query, sqlglot's scope
+   gives that query's CTEs to the query around it as well (``select rolname from
+   pg_roles where 1 = (with pg_roles as (select 1) (select 1) limit 1)``). Every
+   table that isn't a CTE reference must be one of the 11 marts, written
+   ``marts.<name>`` or
    ``<name>``, with no catalog part. A CTE named like a mart is refused, and so
    is a function call where a table's schema or catalog goes
    (``floor(1).mart_top_pulses``): sqlglot reads it as an empty schema, and the
-   rendering would write ``marts`` over it.
+   rendering would write ``marts`` over it. So is an unquoted name in
+   ``_VALUE_NAMES`` in FROM (``from current_schema``), which Postgres runs as a
+   function there even where a CTE has the same quoted name.
+   A column qualified by the name of a function in FROM must be one of that
+   function's columns: Postgres runs any other ``g.f`` as the function call
+   ``f(g)``, with the function's value as the argument, so
+   ``select g.pg_sleep from generate_series(1, 9) g`` sleeps. Its columns are
+   those Postgres gives it (``_FROM_COLUMNS``, or one named like its alias, and
+   ``ordinality``), renamed from the first one on by its alias list. They are the
+   same through a cast to the type the function returns, which Postgres drops.
+   Names are looked up as Postgres does, from the column's own query outwards; an
+   ORDER BY after a parenthesized query is part of that query, as Postgres sorts
+   inside it. Where the guard can't tell whether the qualifier names the function,
+   the function must have the column too. The columns of a row (``unnest`` of an
+   array of a mart's rows) aren't in the query, so naming one is refused.
+   Last, after rule 8, a join that sqlglot reads as ASOF, SEMI, ANTI,
+   STRAIGHT_JOIN or DIRECTED is refused, and so is a UNION, INTERSECT or EXCEPT
+   that it reads with SEMI, ANTI, STRAIGHT_JOIN, INNER, OUTER, CROSS or a join's
+   side before it (``select 1 inner union select 2``): Postgres has none of these,
+   and reads the word as a name, or rejects it. In ``from generate_series(1, 9)
+   asof join t on true`` it is the function's alias, which the tree doesn't have.
 8. The rendering writes every table as ``marts.<name>`` and caps the outer
    LIMIT (or FETCH FIRST) at ``ROW_CAP + 1``; LIMIT NULL, LIMIT ALL, no limit
    or a limit that isn't an integer literal becomes ``ROW_CAP + 1``. FETCH
@@ -155,17 +201,22 @@ The rules, in order:
    (``t.interval``) is no literal.
 
 Postgres reads attribute notation ``t.f`` as the function call ``f(t)``, while
-sqlglot parses it as a column, so the function allow-list doesn't see it. That
-reaches only functions that take one row argument, none of which has a side
-effect; ``t.pg_sleep`` fails as an unknown column, and the role still limits
-what any call can read.
+sqlglot parses it as a column, so the function allow-list doesn't see it. Rule 7
+refuses that for a function in FROM, whose value may be a plain one that any
+one-argument function takes, as long as sqlglot's tree shows the function and its
+name as Postgres reads them. Where it doesn't, the runner's check of Postgres's
+plan can still refuse the call, but it doesn't catch every one (``runner.py`` says
+why).
+For a mart, a CTE or a subquery ``t`` is a row, so it still reaches the functions
+that take one row argument, such as ``t.pg_typeof``, none of which has a side
+effect; ``t.pg_sleep`` fails as an unknown column.
 """
 
 from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -355,6 +406,41 @@ _FUNCTION_NAMES: frozenset[str] = frozenset(
         "jsonb_typeof",
     }
 )
+
+# Functions Postgres calls with no parentheses that return the login's role
+# (system_user, from Postgres 16 on, with how it logged in). All are reserved words.
+_ROLE_NAMES = frozenset({"user", "current_role", "current_user", "session_user", "system_user"})
+
+# The other functions Postgres calls with no parentheses. Outside FROM sqlglot reads
+# each as a function, for the allow-list; in FROM it reads a table's name.
+_VALUE_NAMES = frozenset(
+    {
+        "current_catalog",
+        "current_schema",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "localtime",
+        "localtimestamp",
+    }
+)
+
+# The columns Postgres gives an allowed function in FROM that names its own. Any
+# other has one column, named like its alias.
+_FROM_COLUMNS: dict[str, list[str]] = {
+    "jsonb_array_elements": ["value"],
+    "jsonb_array_elements_text": ["value"],
+    "jsonb_each": ["key", "value"],
+    "jsonb_each_text": ["key", "value"],
+}
+
+# Where sqlglot keeps what a query's FROM reads. (It has "laterals" too, for a LATERAL
+# with no comma or JOIN before it, which Postgres rejects.)
+_FROM_PARTS = ("from_", "joins")
+
+# The words sqlglot may read before JOIN. It has others (ASOF, SEMI, ANTI, STRAIGHT_JOIN,
+# DIRECTED), which Postgres reads as the alias of the table before them.
+_JOIN_WORDS = frozenset({"", "NATURAL", "INNER", "OUTER", "CROSS"})
 
 # The most arguments Postgres takes for each function, by the name as written.
 # coalesce, concat, greatest, least, unnest, json_extract_path, rank and
@@ -568,7 +654,9 @@ def check(text: str) -> Checked | Refusal:
         rendering = _render(tree, tables)
         _check_stable(rendering)
         _check_literals(text, rendering)
-        _check_limit_commas(text)
+        _check_count_commas(text)
+        _check_arrays(tree)
+        _check_joins(tree)
         _check_interval_strings(text, tree)
     except _Refused as refused:
         return Refusal(str(refused))
@@ -612,7 +700,9 @@ def _inspect(tree: exp.Expr) -> tuple[list[exp.Table], tuple[str, ...]]:
     """Rules 3-7: the tables to qualify, and the functions the query calls."""
     _check_queries(tree)
     functions = _check_nodes(tree)
-    return _mart_tables(tree), functions
+    tables = _mart_tables(tree)
+    _check_function_columns(tree)
+    return tables, functions
 
 
 def _check_queries(tree: exp.Expr) -> None:
@@ -623,7 +713,7 @@ def _check_queries(tree: exp.Expr) -> None:
 
 
 def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
-    """Rules 4-6 (node classes, strings, functions, units and casts) and rule 9's to_char format."""
+    """Rules 4-6 on the tree's nodes, and rule 9's to_char format."""
     nodes = list(tree.walk())
     if any(isinstance(node, _ESCAPE_STRINGS) for node in nodes):
         raise _Refused("escape strings are not allowed")
@@ -643,6 +733,14 @@ def _check_nodes(tree: exp.Expr) -> tuple[str, ...]:
             and not _PLAIN_WORD.fullmatch(node.this.name)
         ):
             raise _Refused("date_part or extract unit must be one plain word")
+        if isinstance(node, exp.JSONPathKey) and node.this == "":
+            raise _Refused("rendering drops an empty JSON key")
+        if isinstance(node, exp.Is) and not isinstance(node.expression, (exp.Null, exp.Boolean)):
+            # sqlglot reads any other word as a column: x is normalized, x is document.
+            raise _Refused("only NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM may follow IS")
+        if isinstance(node, exp.Exists) and not isinstance(node.this, (exp.Query, exp.Values)):
+            # exists((select ...) order by x): sqlglot reads the query as an argument.
+            raise _Refused("exists(...) must hold one query")
         if isinstance(node, exp.DataTypeParam) and (
             node.args.get("expression") is not None or not _integer_modifier(node.this)
         ):
@@ -698,10 +796,21 @@ def _check_written(text: str, tree: exp.Expr) -> None:
         for alias in tree.find_all(exp.TableAlias)
         if alias.this is not None and alias.args.get("columns")
     }
+    labels = {
+        name.meta.get("start")
+        for name in tree.find_all(exp.Identifier)
+        if isinstance(name.parent, exp.Alias) and name.arg_key == "alias"
+    }
     for i, token in enumerate(tokens):
         if token.token_type is TokenType.PIPE_GT:
             raise _Refused("the pipe operator |> is not allowed")
         written = text[token.start : token.end + 1]
+        if (
+            written.lower() in _ROLE_NAMES
+            and token.start not in labels
+            and not (i > 0 and tokens[i - 1].token_type is TokenType.DOT)
+        ):
+            raise _Refused(f"function not allowed: {written.lower()}")
         if _INTEGER.match(written):
             # 0o17 is two tokens, 0 and o17: take the rest of the word too.
             written += re.split(r"\W", text[token.end + 1 :], maxsplit=1)[0]
@@ -773,26 +882,63 @@ def _check_clause_words(kinds: list[TokenType]) -> None:
         raise _Refused("LIMIT, OFFSET or FETCH without a count")
 
 
-def _check_limit_commas(text: str) -> None:
-    """Rule 3, checked after rule 8: no comma after a LIMIT's count.
+def _check_count_commas(text: str) -> None:
+    """Rule 3, checked after rule 8: no comma after a count where Postgres takes none.
 
-    Postgres rejects LIMIT a, b, and sqlglot runs a query's as LIMIT b OFFSET a. It
-    runs after the rendering's checks, so a reason they give comes first.
+    After a LIMIT's anywhere: sqlglot runs a query's LIMIT a, b as LIMIT b OFFSET a.
+    After an OFFSET's or FETCH's directly inside array(...) or in (...): in
+    array(select 1 offset 1, t) sqlglot drops the comma and t. It runs after the
+    rendering's checks, so a reason they give comes first.
     """
     tokens = Dialect.get_or_raise(_DIALECT).tokenize(text)
-    # For each open parenthesis or bracket, whether a LIMIT has come at its depth: a
-    # comma there, before it closes, follows the LIMIT's count. How STRAIGHT_JOIN
-    # reads doesn't matter here, so the tree isn't walked for it.
-    limits = [False]
-    for kind in _clause_kinds(tokens, straight_joins=False):
+    # For each open parenthesis or bracket, whether it is an ARRAY's or an IN's, and
+    # the count that has come at its depth: a comma there, before it closes, follows
+    # that count. How STRAIGHT_JOIN reads doesn't matter here, so the tree isn't
+    # walked for it.
+    calls = [False]
+    counts: list[str | None] = [None]
+    for i, kind in enumerate(_clause_kinds(tokens, straight_joins=False)):
         if kind in _OPENING:
-            limits.append(False)
+            # sqlglot reads a quoted "array" as ARRAY too.
+            calls.append(i > 0 and _read(tokens[i - 1]) in ("array", "in"))
+            counts.append(None)
         elif kind in _CLOSING:
-            limits.pop()
+            calls.pop()
+            counts.pop()
         elif kind is TokenType.LIMIT:
-            limits[-1] = True
-        elif kind is TokenType.COMMA and limits[-1]:
-            raise _Refused("comma after a LIMIT count")
+            counts[-1] = "a LIMIT"
+        elif kind in _COUNTED and calls[-1] and counts[-1] is None:
+            counts[-1] = "an OFFSET or FETCH"
+        elif kind is TokenType.COMMA and counts[-1] is not None:
+            raise _Refused(f"comma after {counts[-1]} count")
+
+
+def _check_arrays(tree: exp.Expr) -> None:
+    """Rule 4, checked after rule 8: only ``array(query)`` starts with a query.
+
+    sqlglot writes any array whose first element is a query as ARRAY(that query).
+    """
+    for array in tree.find_all(exp.Array):
+        elements = array.expressions
+        if (
+            elements
+            and isinstance(elements[0], exp.Query)
+            # sqlglot sets value_constructor for array[one query], not for array(query).
+            and (len(elements) > 1 or array.args.get("value_constructor"))
+        ):
+            raise _Refused("rendering changes an array that starts with a query")
+
+
+def _check_joins(tree: exp.Expr) -> None:
+    """Rule 7, checked after rule 8: no join of a kind Postgres doesn't have."""
+    for join in tree.find_all(exp.Join):
+        for word in (join.method, join.kind, "DIRECTED" if join.args.get("directed") else ""):
+            if word not in _JOIN_WORDS:
+                raise _Refused(f"join not allowed: {word}")
+    for operation in tree.find_all(exp.SetOperation):
+        # from t semi union select ...: SEMI is t's alias.
+        if word := operation.side or operation.kind:
+            raise _Refused(f"set operation not allowed: {word} {operation.key.upper()}")
 
 
 def _has_straight_join(tree: exp.Expr) -> bool:
@@ -924,6 +1070,7 @@ def _mart_tables(tree: exp.Expr) -> list[exp.Table]:
                 raise _Refused("schema-qualified function calls are not allowed")
             continue
         if id(table) in cte_refs:
+            _check_from_name(table)
             continue
         if not (
             isinstance(table.this, exp.Identifier)
@@ -934,7 +1081,16 @@ def _mart_tables(tree: exp.Expr) -> list[exp.Table]:
             name = ".".join(part.sql(dialect=_DIALECT) for part in table.parts)
             raise _Refused(f"table not allowed: {name}")
         tables.append(table)
+    for lateral in tree.find_all(exp.Lateral):
+        _check_from_name(lateral)
     return tables
+
+
+def _check_from_name(item: exp.Expr) -> None:
+    """Rule 7: no ``_VALUE_NAMES`` function in FROM (a quoted name is written with its quotes)."""
+    name = item.this.sql(dialect=_DIALECT).lower()
+    if name in _VALUE_NAMES:
+        raise _Refused(f"function not allowed: {name}")
 
 
 def _names_cte(table: exp.Table, scope: Scope) -> bool:
@@ -943,7 +1099,141 @@ def _names_cte(table: exp.Table, scope: Scope) -> bool:
         and not table.db
         and not table.catalog
         and table.name in scope.cte_sources
+        and _with_defines(table)
     )
+
+
+def _with_defines(table: exp.Table) -> bool:
+    """Whether a WITH around the table defines its name, as Postgres looks it up.
+
+    sqlglot's scope also has the CTEs of a parenthesized query inside this one when a
+    clause follows its parenthesis: ``(with c as (...) (select 1) limit 1)``.
+    """
+    cte: exp.Expr | None = None
+    for node, part in _around(table):
+        if isinstance(node, exp.CTE):
+            cte = node
+        # Inside a WITH, a CTE sees the ones before it, or all of them after RECURSIVE.
+        within = isinstance(node, exp.With)
+        ctes = node if within else node.args.get("with_") if part != "with_" else None
+        for other in ctes.expressions if ctes else ():
+            if within and other is cte and not node.args.get("recursive"):
+                break
+            if other.alias == table.name:
+                return True
+    return False
+
+
+def _around(node: exp.Expr) -> Iterator[tuple[exp.Expr, str | None]]:
+    """What holds the node, from the inside out, each with the part of it that does.
+
+    An ORDER BY after a parenthesized query is that query's own to Postgres, which sorts
+    inside it, so the query comes before its parentheses do.
+    """
+    while node.parent is not None:
+        part, node = node.arg_key, node.parent
+        if isinstance(node, exp.Subquery) and part == "order":
+            yield node.unnest(), part
+        yield node, part
+
+
+@dataclass(frozen=True)
+class _FromFunction:
+    """A function in FROM: its node there, and the names Postgres gives it and its columns.
+
+    ``name`` is None where the guard doesn't know it.
+    """
+
+    item: exp.Expr
+    name: str | None
+    columns: list[str]
+
+
+def _check_function_columns(tree: exp.Expr) -> None:
+    """Rule 7: a column qualified by the name of a function in FROM is one of its own."""
+    functions = [
+        _from_function(item)
+        for item in tree.find_all(exp.Table, exp.Lateral, exp.Unnest)
+        if isinstance(item if isinstance(item, exp.Unnest) else item.this, exp.Func)
+        # Its Lateral has the alias.
+        and not isinstance(item.parent, exp.Lateral)
+    ]
+    for column in tree.find_all(exp.Column) if functions else ():
+        if not column.table or isinstance(column.this, exp.Star):
+            continue
+        for function in functions:
+            if _cut(column.name) not in function.columns and _may_name(column, function):
+                written = column.sql(dialect=_DIALECT)
+                raise _Refused(f"not a column of a function in FROM: {written}")
+
+
+def _from_function(item: exp.Expr) -> _FromFunction:
+    function = item.this if isinstance(item, (exp.Table, exp.Lateral)) else item
+    # Postgres drops a cast to the type a function already returns, and then reads the
+    # function's own columns. The functions in _FROM_COLUMNS take no other cast in FROM.
+    called = function
+    while isinstance(called, (exp.Cast, exp.Paren)) and isinstance(
+        called.this, (exp.Func, exp.Paren)
+    ):
+        called = called.this
+    written = called.sql(dialect=_DIALECT).partition("(")[0].strip('"').lower()
+    alias = _cut(item.alias)
+    # Postgres names trim btrim, ltrim or rtrim, and a cast after its operand or type.
+    name = alias or (None if isinstance(function, (exp.Trim, exp.Cast)) else written)
+    table_alias = item.args.get("alias")
+    columns = [_cut(column.name) for column in table_alias.columns] if table_alias else []
+    given = _FROM_COLUMNS.get(written, [name] if name else [])
+    ordinality = item.args.get("ordinality")
+    if isinstance(function, exp.Unnest):
+        ordinality = function.args.get("offset")
+        if isinstance(ordinality, exp.Identifier):
+            # sqlglot keeps the last name of the alias list here.
+            columns.append(_cut(ordinality.name))
+        if len(function.expressions) > 1:
+            given = [written] * len(function.expressions)
+    if ordinality:
+        given = [*given, "ordinality"]
+    return _FromFunction(item, name, columns + given[len(columns) :])
+
+
+def _may_name(column: exp.Column, function: _FromFunction) -> bool:
+    """Whether the column's qualifier names this function, or the guard can't tell.
+
+    Postgres looks in the query that holds the column, then in each one outside it.
+    What a query's FROM reads is visible everywhere in it but in its own CTEs, and,
+    inside the FROM, in no fixed way (a derived table doesn't see the one before it).
+    """
+    qualifier = _cut(column.table)
+    if function.name not in (qualifier, None):
+        return False
+    query = function.item.find_ancestor(exp.Select)
+    for node, part in _around(column):
+        if node is function.item and part not in _FROM_PARTS:
+            # In the function's own arguments; a join after it hangs there too.
+            return False
+        if not isinstance(node, exp.Select) or part == "with_":
+            if node is query:
+                return False
+            continue
+        if part not in _FROM_PARTS and any(
+            _cut(item.alias_or_name) == qualifier and item is not function.item
+            for item in _from_items(node)
+        ):
+            return False
+        if node is query:
+            return True
+    return False
+
+
+def _from_items(query: exp.Select) -> list[exp.Expr]:
+    """What the query's FROM reads, without what a parenthesized join holds."""
+    parts = [query.args.get("from_"), *(query.args.get("joins") or ())]
+    return [part.this for part in parts if part]
+
+
+def _cut(name: str) -> str:
+    """A name as Postgres keeps it: its first 63 bytes."""
+    return name.encode()[:63].decode(errors="ignore")
 
 
 def _render(tree: exp.Expr, tables: list[exp.Table]) -> str:

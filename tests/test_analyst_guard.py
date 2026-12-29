@@ -329,10 +329,708 @@ def test_function_where_a_table_name_part_goes_is_refused(sql: str, reason_name:
             "table not allowed: pg_roles",
             id="cte-read-before-it-is-defined",
         ),
+        # A CTE of a query inside this one isn't visible here. sqlglot's scope says it is
+        # when a clause follows that query's parenthesis.
+        pytest.param(
+            "select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-with-a-limit",
+        ),
+        pytest.param(
+            "select name from pg_settings "
+            "where 1 = (with pg_settings as (select 1) (select 1) offset 0)",
+            "table not allowed: pg_settings",
+            id="cte-of-an-inner-query-with-an-offset",
+        ),
+        pytest.param(
+            "select usename from pg_stat_activity "
+            "where 1 = (with pg_stat_activity as (select 1) (select 1) order by 1)",
+            "table not allowed: pg_stat_activity",
+            id="cte-of-an-inner-query-with-an-order-by",
+        ),
+        pytest.param(
+            "with a as (select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)), "
+            "pg_roles as (select 1) select * from a",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-and-one-defined-later",
+        ),
+        pytest.param(
+            "with c as (select 1) select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-beside-another-cte",
+        ),
+        pytest.param(
+            "with pg_roles as (select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)) select * from pg_roles",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-in-a-cte-of-its-name",
+        ),
+        # b's own WITH is inside a, which still doesn't see the pg_roles defined after it.
+        pytest.param(
+            "with a as (with b as (select rolname from pg_roles "
+            "where 1 = (with pg_roles as (select 1) (select 1) limit 1)) select * from b), "
+            "pg_roles as (select 1) select * from a",
+            "table not allowed: pg_roles",
+            id="cte-of-an-inner-query-in-a-cte-of-another-cte-s-with",
+        ),
     ],
 )
 def test_search_path_and_cte_tricks_are_refused(sql: str, reason: str) -> None:
     assert _reason(sql) == reason
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(
+            "WITH c AS (SELECT 1 AS n), d AS (SELECT n FROM c) SELECT * FROM d", id="earlier-cte"
+        ),
+        pytest.param(
+            "WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3) "
+            "SELECT * FROM c",
+            id="recursive",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT 1 AS n) SELECT (SELECT n FROM (SELECT n FROM c) AS s)",
+            id="from-inside",
+        ),
+        pytest.param(
+            "SELECT (WITH c AS (SELECT 1 AS n) (SELECT n FROM c) LIMIT 1)",
+            id="with-before-a-parenthesized-query",
+        ),
+    ],
+)
+def test_cte_where_postgres_sees_it_is_accepted(sql: str) -> None:
+    assert _accepted(sql).sql == f"{sql} {_CAPPED}"
+
+
+_VALUE_NAMES = [
+    "current_catalog",
+    "current_schema",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+]
+
+
+@pytest.mark.parametrize("name", _VALUE_NAMES)
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("select * from {0}", id="from"),
+        pytest.param("select d.* from marts.mart_threat_tags t cross join {0} d", id="join"),
+        pytest.param("select 1 where exists(table {0})", id="table"),
+    ],
+)
+def test_value_function_behind_a_cte_of_its_name_is_refused(query: str, name: str) -> None:
+    """Unquoted in FROM, Postgres runs the function; sqlglot reads the CTE."""
+    for written in (name, name.upper()):
+        sql = f'with "{name}" as (select 1 as a) {query.format(written)}'
+        assert _reason(sql) == f"function not allowed: {name}"
+
+
+@pytest.mark.parametrize("name", ["current_date", "current_timestamp"])
+def test_value_function_after_lateral_is_refused(name: str) -> None:
+    """The allow-list has these two, so only the FROM rule refuses them here."""
+    sql = f"select d.* from marts.mart_threat_tags t cross join lateral {name} d"
+    assert _reason(sql) == f"function not allowed: {name}"
+
+
+@pytest.mark.parametrize("name", _VALUE_NAMES)
+def test_value_function_name_that_is_a_name_is_accepted(name: str) -> None:
+    quoted = f'with "{name}" as (select 1 as a) select a from "{name}"'
+    assert _accepted(quoted).sql == (
+        f'WITH "{name}" AS (SELECT 1 AS a) SELECT a FROM "{name}" {_CAPPED}'
+    )
+    column = f"select t.{name} from (select 1 as {name}) t"
+    assert _accepted(column).sql == (f"SELECT t.{name} FROM (SELECT 1 AS {name}) AS t {_CAPPED}")
+
+
+def test_value_function_outside_from_is_accepted() -> None:
+    assert _accepted("select current_date, current_timestamp").sql == (
+        f"SELECT CURRENT_DATE, CURRENT_TIMESTAMP {_CAPPED}"
+    )
+
+
+# --- rule 7: columns of a function in FROM ----------------------------------------
+
+_LONG = "a" * 63
+_WIDE = "\u00e9" * 31  # 62 bytes
+
+
+@pytest.mark.parametrize(
+    ("sql", "column"),
+    [
+        # Postgres runs each as f(g): the login's role, a sleep, a lock that outlives the
+        # rollback, any SELECT the role may run, a catalog lookup.
+        pytest.param(
+            "select g.current_setting from unnest(array['session_authorization']) g",
+            "g.current_setting",
+            id="current_setting",
+        ),
+        pytest.param("select g.pg_sleep from generate_series(1, 1) g", "g.pg_sleep", id="pg_sleep"),
+        pytest.param(
+            "select g.pg_advisory_lock from generate_series(1, 1) as g",
+            "g.pg_advisory_lock",
+            id="pg_advisory_lock",
+        ),
+        pytest.param(
+            "select g.ts_stat from unnest(array["
+            "'select to_tsvector(rolname::text) from pg_catalog.pg_roles']) g",
+            "g.ts_stat",
+            id="ts_stat",
+        ),
+        pytest.param(
+            "select g.pg_get_userbyid from generate_series(10, 10) g",
+            "g.pg_get_userbyid",
+            id="pg_get_userbyid",
+        ),
+        # A type's name is a cast, outside rule 6's list too.
+        pytest.param(
+            "select g.regclass from unnest(array['pg_roles']) g", "g.regclass", id="a-cast"
+        ),
+        pytest.param(
+            """select "g"."pg_sleep" from generate_series(1, 1) g""", '"g"."pg_sleep"', id="quoted"
+        ),
+        # Every kind of function, and every way into FROM.
+        pytest.param(
+            "select g.current_setting from lower('SESSION_AUTHORIZATION') g",
+            "g.current_setting",
+            id="lower",
+        ),
+        pytest.param(
+            "select g.current_setting from cast('session_authorization' as text) g",
+            "g.current_setting",
+            id="cast",
+        ),
+        pytest.param(
+            "select e.current_setting from jsonb_array_elements_text('[]'::jsonb) e",
+            "e.current_setting",
+            id="jsonb_array_elements_text",
+        ),
+        pytest.param(
+            "select g.pg_sleep from generate_series(1, 1) with ordinality g",
+            "g.pg_sleep",
+            id="with-ordinality",
+        ),
+        pytest.param(
+            "select g.pg_sleep from marts.mart_threat_tags t, generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="after-a-comma",
+        ),
+        pytest.param(
+            "select g.pg_sleep from marts.mart_threat_tags t left join generate_series(1, 1) g on true",
+            "g.pg_sleep",
+            id="after-a-join",
+        ),
+        pytest.param(
+            "select g.current_setting from marts.mart_threat_tags t "
+            "cross join lateral unnest(array[t.tag]) g",
+            "g.current_setting",
+            id="after-lateral-unnest",
+        ),
+        pytest.param(
+            "select g.current_setting from marts.mart_threat_tags t, lateral lower(t.tag) g",
+            "g.current_setting",
+            id="after-lateral-lower",
+        ),
+        pytest.param(
+            "select g.pg_sleep from (marts.mart_threat_tags t cross join generate_series(1, 1) g)",
+            "g.pg_sleep",
+            id="in-a-parenthesized-join",
+        ),
+        # sqlglot keeps such a join under its first item, here the function itself.
+        pytest.param(
+            "select 1 from (generate_series(1, 1) g cross join unnest(array[g.pg_sleep]) u)",
+            "g.pg_sleep",
+            id="in-a-join-that-starts-with-the-function",
+        ),
+        # Without an alias the name is Postgres's own: trim is btrim, a cast is its type.
+        pytest.param(
+            "select unnest.current_setting from unnest(array['session_authorization'])",
+            "unnest.current_setting",
+            id="no-alias",
+        ),
+        pytest.param(
+            """select jsonb_object_keys.current_setting from "jsonb_object_keys"('{}'::jsonb)""",
+            "jsonb_object_keys.current_setting",
+            id="no-alias-quoted",
+        ),
+        pytest.param(
+            "select btrim.current_setting from trim(' session_authorization ')",
+            "btrim.current_setting",
+            id="no-alias-trim",
+        ),
+        pytest.param(
+            "select text.current_setting from cast('session_authorization' as text)",
+            "text.current_setting",
+            id="no-alias-cast",
+        ),
+        # Every clause.
+        pytest.param(
+            "select 1 from generate_series(1, 1) g where g.pg_sleep is null",
+            "g.pg_sleep",
+            id="in-where",
+        ),
+        pytest.param(
+            "select count(*) from generate_series(1, 1) g group by g.pg_sleep",
+            "g.pg_sleep",
+            id="in-group-by",
+        ),
+        pytest.param(
+            "select 1 from generate_series(1, 1) g order by g.pg_sleep",
+            "g.pg_sleep",
+            id="in-order-by",
+        ),
+        pytest.param(
+            "select 1 from generate_series(1, 1) g join marts.mart_threat_tags t on g.pg_sleep is null",
+            "g.pg_sleep",
+            id="in-on",
+        ),
+        pytest.param(
+            "select 1 from generate_series(1, 1) g, unnest(array[g.pg_sleep]) u",
+            "g.pg_sleep",
+            id="in-another-function's-argument",
+        ),
+        pytest.param(
+            "select 1 limit (select g.pg_sleep from generate_series(1, 1) g)",
+            "g.pg_sleep",
+            id="in-a-replaced-limit",
+        ),
+        # An alias list hides the column Postgres gives, so its name is a function's again.
+        pytest.param(
+            "select pg_sleep.pg_sleep from generate_series(1, 1) pg_sleep(x)",
+            "pg_sleep.pg_sleep",
+            id="alias-behind-its-list",
+        ),
+        pytest.param(
+            "select lower.lower from jsonb_array_elements_text('[]'::jsonb) lower",
+            "lower.lower",
+            id="alias-of-a-function-with-its-own-column",
+        ),
+        pytest.param(
+            """select e.key from jsonb_each('{"a":1}'::jsonb) e(k)""", "e.key", id="renamed-column"
+        ),
+        pytest.param(
+            "select g.ordinality from unnest(array['a']) with ordinality g(x, n)",
+            "g.ordinality",
+            id="renamed-ordinality",
+        ),
+        pytest.param("select g.ordinality from unnest(array['a']) g", "g.ordinality", id="none"),
+        # From a query inside the function's.
+        pytest.param(
+            "select (select g.pg_sleep) from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="from-inside",
+        ),
+        pytest.param(
+            "select (select g.pg_sleep from generate_series(1, 1) g(pg_sleep), "
+            "(select g.pg_sleep from marts.mart_threat_tags t) s) from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="from-inside-past-a-column-it-cannot-see",
+        ),
+        # A derived table doesn't see the tables beside it, nor a CTE the FROM after it,
+        # so g is the function outside.
+        pytest.param(
+            "select (select s.f from marts.mart_threat_tags g, (select g.pg_sleep as f) s) "
+            "from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="past-a-mart-beside-a-derived-table",
+        ),
+        pytest.param(
+            "select (select s.f from (select g.pg_sleep as f) s, marts.mart_threat_tags g) "
+            "from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="past-a-mart-after-a-derived-table",
+        ),
+        pytest.param(
+            "select (with c as (select g.pg_sleep as f) select c.f from c, marts.mart_threat_tags g) "
+            "from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="past-a-mart-after-a-cte",
+        ),
+        pytest.param(
+            "select (select g.pg_sleep from (marts.mart_threat_tags g cross join (select 1) z) j) "
+            "from generate_series(1, 1) g",
+            "g.pg_sleep",
+            id="past-a-mart-a-join-alias-hides",
+        ),
+        # Postgres cuts a name at 63 bytes, so these two are one.
+        pytest.param(
+            f"select {_LONG}x.pg_sleep from generate_series(1, 1) {_LONG}y",
+            f"{_LONG}x.pg_sleep",
+            id="long-names",
+        ),
+        pytest.param(
+            f"select {_WIDE}\u00e9.pg_sleep from generate_series(1, 1) {_WIDE}\u00fc",
+            f"{_WIDE}\u00e9.pg_sleep",
+            id="long-names-of-two-byte-letters",
+        ),
+        # Postgres drops a cast to the type the function already returns: the column is
+        # still value, and the alias is the call.
+        pytest.param(
+            "select ts_stat.ts_stat from cast(jsonb_array_elements_text("
+            """'["select to_tsvector(rolname::text) from pg_catalog.pg_roles"]'::jsonb) as text) """
+            "ts_stat",
+            "ts_stat.ts_stat",
+            id="ts_stat-behind-a-cast-to-its-own-type",
+        ),
+        pytest.param(
+            "select current_setting.current_setting from cast(jsonb_array_elements_text("
+            """'["session_authorization"]'::jsonb) as text) current_setting""",
+            "current_setting.current_setting",
+            id="current_setting-behind-a-cast-to-its-own-type",
+        ),
+        pytest.param(
+            "select e.e from cast(cast((jsonb_array_elements('[1]'::jsonb)) as jsonb) as jsonb) e",
+            "e.e",
+            id="behind-two-casts-and-parentheses",
+        ),
+        pytest.param(
+            "select u.current_setting from generate_series(1, 1) g, "
+            "unnest(array['session_authorization']) u",
+            "u.current_setting",
+            id="second-function-in-from",
+        ),
+        # An ORDER BY after a parenthesized query sorts inside it, where its FROM is visible.
+        pytest.param(
+            "select * from ((select 1 as a from generate_series(1, 1) g) "
+            "order by g.pg_sleep is null) s",
+            "g.pg_sleep",
+            id="order-by-after-a-parenthesized-query",
+        ),
+        pytest.param(
+            "select 1 in (((select 1 from generate_series(1, 1) g)) "
+            "order by (select g.pg_sleep is null))",
+            "g.pg_sleep",
+            id="order-by-after-two-parentheses",
+        ),
+        pytest.param(
+            "select ((select 1 from generate_series(1, 1) g limit 1) order by g.pg_sleep is null) "
+            "from marts.mart_threat_tags g",
+            "g.pg_sleep",
+            id="order-by-after-a-parenthesized-query-past-a-mart",
+        ),
+        # A row type's columns aren't in the query, so they are refused as well.
+        pytest.param(
+            "select u.tag from unnest(array(select t from marts.mart_threat_tags t)) u",
+            "u.tag",
+            id="rows-of-a-mart",
+        ),
+    ],
+)
+def test_function_call_written_as_a_column_is_refused(sql: str, column: str) -> None:
+    assert _reason(sql) == f"not a column of a function in FROM: {column}"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param("SELECT g.g FROM GENERATE_SERIES(1, 1) AS g", id="the-alias"),
+        pytest.param("SELECT u.u FROM UNNEST(ARRAY['a']) AS u", id="the-alias-of-unnest"),
+        pytest.param(
+            """SELECT k.k FROM JSONB_OBJECT_KEYS(CAST('{"a":1}' AS JSONB)) AS k""",
+            id="the-alias-of-jsonb_object_keys",
+        ),
+        pytest.param("SELECT u.x FROM UNNEST(ARRAY['a']) AS u(x)", id="alias-list"),
+        pytest.param(
+            "SELECT e.value FROM JSONB_ARRAY_ELEMENTS(CAST('[1]' AS JSONB)) AS e", id="value"
+        ),
+        pytest.param(
+            "SELECT e.value FROM JSONB_ARRAY_ELEMENTS_TEXT(CAST('[1]' AS JSONB)) AS e",
+            id="value-of-text",
+        ),
+        pytest.param(
+            """SELECT e.key, e.value FROM JSONB_EACH(CAST('{"a":1}' AS JSONB)) AS e""",
+            id="key-and-value",
+        ),
+        pytest.param(
+            """SELECT e.key, e.value FROM JSONB_EACH_TEXT(CAST('{"a":1}' AS JSONB)) AS e""",
+            id="key-and-value-of-text",
+        ),
+        pytest.param(
+            """SELECT e.k, e.value FROM JSONB_EACH(CAST('{"a":1}' AS JSONB)) AS e(k)""",
+            id="alias-list-over-the-first-column",
+        ),
+        pytest.param(
+            "SELECT u.u, u.ordinality FROM UNNEST(ARRAY['a']) WITH ORDINALITY AS u", id="ordinality"
+        ),
+        pytest.param(
+            "SELECT u.x, u.ordinality FROM UNNEST(ARRAY['a']) WITH ORDINALITY AS u(x)",
+            id="ordinality-after-an-alias-list",
+        ),
+        pytest.param(
+            "SELECT u.x, u.n FROM UNNEST(ARRAY['a']) WITH ORDINALITY AS u(x, n)",
+            id="ordinality-in-the-alias-list",
+        ),
+        pytest.param(
+            "SELECT g.g, g.ordinality FROM GENERATE_SERIES(1, 1) WITH ORDINALITY AS g",
+            id="ordinality-of-generate_series",
+        ),
+        pytest.param(
+            "SELECT e.value, e.ordinality FROM marts.mart_data_quality AS q "
+            "CROSS JOIN LATERAL JSONB_ARRAY_ELEMENTS(q.tlp_distribution) WITH ORDINALITY AS e",
+            id="ordinality-after-lateral",
+        ),
+        pytest.param(
+            "SELECT u.x, u.n FROM marts.mart_threat_tags AS t "
+            "CROSS JOIN LATERAL UNNEST(ARRAY[t.tag]) WITH ORDINALITY AS u(x, n)",
+            id="alias-list-after-lateral-unnest",
+        ),
+        pytest.param(
+            "SELECT t.tag FROM marts.mart_threat_tags AS t "
+            "JOIN LATERAL UNNEST(ARRAY[t.tag]) AS unnest(x) ON unnest.x = t.tag",
+            id="alias-like-the-function-after-lateral-unnest",
+        ),
+        pytest.param(
+            "SELECT u.x, u.unnest FROM UNNEST(ARRAY['a'], ARRAY['b']) AS u(x)",
+            id="unnest-of-two-arrays",
+        ),
+        pytest.param(
+            "SELECT generate_series.generate_series FROM GENERATE_SERIES(1, 1)", id="no-alias"
+        ),
+        pytest.param("SELECT unnest.unnest FROM UNNEST(ARRAY['a'])", id="no-alias-unnest"),
+        pytest.param(
+            "SELECT jsonb_array_elements.value FROM JSONB_ARRAY_ELEMENTS(CAST('[1]' AS JSONB))",
+            id="no-alias-value",
+        ),
+        pytest.param('SELECT "G"."G" FROM GENERATE_SERIES(1, 1) AS "G"', id="quoted"),
+        pytest.param("SELECT g.* FROM GENERATE_SERIES(1, 1) AS g", id="star"),
+        # A mart's column beside a function, one a function's argument reads, and a mart
+        # with the alias of a function outside it.
+        pytest.param(
+            "SELECT t.pg_typeof, g.g FROM marts.mart_threat_tags AS t, GENERATE_SERIES(1, 1) AS g",
+            id="beside-a-mart",
+        ),
+        pytest.param(
+            "SELECT (SELECT MAX(e.value) FROM JSONB_EACH_TEXT(e.tlp_distribution) AS e) "
+            "FROM marts.mart_data_quality AS e",
+            id="argument-from-outside",
+        ),
+        pytest.param(
+            "SELECT (SELECT MAX(g.tag) FROM marts.mart_threat_tags AS g) "
+            "FROM GENERATE_SERIES(1, 1) AS g",
+            id="mart-that-hides-a-function",
+        ),
+        pytest.param(
+            "SELECT (SELECT MAX(g.tag) FROM marts.mart_top_pulses AS p "
+            "CROSS JOIN marts.mart_threat_tags AS g) FROM GENERATE_SERIES(1, 1) AS g",
+            id="joined-mart-that-hides-a-function",
+        ),
+        pytest.param(
+            "SELECT (SELECT MAX(u.y) FROM UNNEST(ARRAY[u.x]) AS u(y)) FROM UNNEST(ARRAY['a']) AS u(x)",
+            id="function-that-hides-a-function",
+        ),
+        pytest.param(
+            "SELECT e.value, e.ordinality FROM CAST(JSONB_ARRAY_ELEMENTS_TEXT("
+            "CAST('[1]' AS JSONB)) AS TEXT) WITH ORDINALITY AS e",
+            id="value-behind-a-cast",
+        ),
+        pytest.param(
+            "SELECT u.u FROM CAST(UNNEST(ARRAY['a']) AS TEXT) AS u", id="the-alias-behind-a-cast"
+        ),
+        pytest.param(
+            "SELECT c.c FROM (SELECT 'x' AS jsonb_each) AS q, CAST(jsonb_each AS TEXT) AS c",
+            id="cast-of-a-column-named-like-a-function",
+        ),
+        pytest.param(
+            "SELECT ((SELECT 1 FROM marts.mart_threat_tags AS g LIMIT 1) ORDER BY g.tag) "
+            "FROM GENERATE_SERIES(1, 1) AS g",
+            id="order-by-after-a-parenthesized-mart-that-hides-a-function",
+        ),
+    ],
+)
+def test_column_of_a_function_in_from_is_accepted(sql: str) -> None:
+    assert _accepted(sql).sql == f"{sql} {_CAPPED}"
+
+
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        # Postgres reads each word as the alias of the table before it: the column names it.
+        pytest.param(
+            "select asof.current_setting from unnest(array['session_authorization']) asof "
+            "join (select 1) z on true",
+            "join not allowed: ASOF",
+            id="asof",
+        ),
+        pytest.param(
+            "select asof.pg_advisory_lock from generate_series(7, 7) asof cross join (select 1) z",
+            "join not allowed: ASOF",
+            id="asof-cross",
+        ),
+        pytest.param(
+            "select semi.current_setting from unnest(array['session_authorization']) semi "
+            "join (select 'session_authorization' as semi) z using (semi)",
+            "join not allowed: SEMI",
+            id="semi",
+        ),
+        pytest.param(
+            "select anti.current_setting from (select 1) q "
+            "join (unnest(array['session_authorization']) anti join (select 1) z on true) on true",
+            "join not allowed: ANTI",
+            id="anti-in-parentheses",
+        ),
+        pytest.param(
+            "with b as (select 1 as a) select (select mart_threat_tags.current_setting "
+            "from marts.mart_threat_tags straight_join (b) limit 1) "
+            "from unnest(array['session_authorization']) mart_threat_tags",
+            "join not allowed: STRAIGHT_JOIN",
+            id="straight_join",
+        ),
+        # DIRECTED after an alias is no name to Postgres, which rejects it; sqlglot drops it.
+        pytest.param(
+            "select 1 from marts.mart_threat_tags t directed join marts.mart_threat_tags u on true",
+            "join not allowed: DIRECTED",
+            id="directed",
+        ),
+        pytest.param(
+            "select semi.current_setting from unnest(array['session_authorization']) semi "
+            "union select 'a'",
+            "set operation not allowed: SEMI UNION",
+            id="semi-union",
+        ),
+        pytest.param(
+            "select anti.current_setting from unnest(array['session_authorization']) anti "
+            "except all select 'a'",
+            "set operation not allowed: ANTI EXCEPT",
+            id="anti-except",
+        ),
+        pytest.param(
+            "select 1 from marts.mart_threat_tags left intersect select 1",
+            "set operation not allowed: LEFT INTERSECT",
+            id="left-intersect",
+        ),
+        pytest.param(
+            "select tag from marts.mart_threat_tags where true straight_join union select 'a'",
+            "set operation not allowed: STRAIGHT_JOIN UNION",
+            id="straight_join-union",
+        ),
+        # A set operation is refused after a word that Postgres does have before JOIN too.
+        pytest.param(
+            "select 1 inner union select 2",
+            "set operation not allowed: INNER UNION",
+            id="inner-union",
+        ),
+        pytest.param(
+            "select 1 outer except select 2",
+            "set operation not allowed: OUTER EXCEPT",
+            id="outer-except",
+        ),
+        pytest.param(
+            "select 1 cross intersect select 2",
+            "set operation not allowed: CROSS INTERSECT",
+            id="cross-intersect",
+        ),
+    ],
+)
+def test_alias_that_sqlglot_reads_as_a_join_word_is_refused(sql: str, reason: str) -> None:
+    assert _reason(sql) == reason
+
+
+@pytest.mark.parametrize(
+    "join", ["NATURAL JOIN", "NATURAL LEFT JOIN", "CROSS JOIN", "LEFT JOIN", "INNER JOIN"]
+)
+def test_join_postgres_has_is_accepted(join: str) -> None:
+    condition = "" if join.startswith(("NATURAL", "CROSS")) else " ON TRUE"
+    sql = (
+        f"SELECT t.tag FROM marts.mart_threat_tags AS t {join} marts.mart_threat_tags AS u"
+        f"{condition}"
+    )
+    assert _accepted(sql).sql == f"{sql} {_CAPPED}"
+
+
+@pytest.mark.parametrize("word", ["asof", "semi", "anti", "straight_join", "directed"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("SELECT X.tag FROM marts.mart_threat_tags AS X CROSS JOIN c", id="after-as"),
+        pytest.param('SELECT "X".tag FROM marts.mart_threat_tags AS "X", c', id="quoted"),
+        pytest.param("SELECT c.X FROM c UNION SELECT 1", id="after-a-dot"),
+    ],
+)
+def test_join_word_that_is_a_name_is_accepted(query: str, word: str) -> None:
+    sql = f"WITH c AS (SELECT 1 AS {word}) {query.replace('X', word)}"
+    assert _accepted(sql).sql == f"{sql} {_CAPPED}"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot reads the query as exists's argument, and the ORDER BY as the call's own.
+        pytest.param(
+            "select exists((select 1 from unnest(array["
+            "'select to_tsvector(rolname::text) from pg_catalog.pg_roles']) g) "
+            "order by g.ts_stat is null)",
+            id="order-by",
+        ),
+        pytest.param("select exists((select 1) limit 1)", id="limit"),
+        pytest.param("select exists(1)", id="no-query"),
+    ],
+)
+def test_exists_of_more_than_one_query_is_refused(sql: str) -> None:
+    assert _reason(sql) == "exists(...) must hold one query"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT 1",
+        "(SELECT 1)",
+        "VALUES (1)",
+        "(VALUES (1))",
+        "WITH c AS (SELECT 1) SELECT * FROM c",
+        "(SELECT 1) UNION (SELECT 2) ORDER BY 1",
+    ],
+)
+def test_exists_of_one_query_is_accepted(query: str) -> None:
+    assert _accepted(f"select exists({query})").sql == f"SELECT EXISTS({query}) {_CAPPED}"
+
+
+@pytest.mark.parametrize("word", ["normalized", "nfc normalized", "document", "1", "'t'", '"true"'])
+@pytest.mark.parametrize("operator", ["is", "is not"])
+def test_word_after_is_that_is_no_truth_value_is_refused(operator: str, word: str) -> None:
+    assert _reason(f"select tag {operator} {word} from marts.mart_threat_tags") == (
+        "only NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM may follow IS"
+    )
+
+
+@pytest.mark.parametrize(
+    ("condition", "rendering"),
+    [
+        ("tag is null", "tag IS NULL"),
+        ("tag is not null", "tag IS NOT NULL"),
+        ("tag isnull", "tag IS NULL"),
+        ("tag notnull", "tag IS NOT NULL"),
+        ("(tag = 'a') is true", "(tag = 'a') IS TRUE"),
+        ("(tag = 'a') is not false", "NOT (tag = 'a') IS FALSE"),
+        ("(tag = 'a') is unknown", "(tag = 'a') IS NULL"),
+        ("(tag = 'a') is not unknown", "(tag = 'a') IS NOT NULL"),
+        ("tag is distinct from 'a'", "tag IS DISTINCT FROM 'a'"),
+        ("tag is not distinct from 'a'", "tag IS NOT DISTINCT FROM 'a'"),
+    ],
+)
+def test_truth_value_after_is_is_accepted(condition: str, rendering: str) -> None:
+    sql = f"select {condition} from marts.mart_threat_tags"
+    assert _accepted(sql).sql == f"SELECT {rendering} FROM marts.mart_threat_tags {_CAPPED}"
+
+
+@pytest.mark.parametrize("name", ["arg_min", "min_by", "argmin"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param("tag, 1", id="two-arguments"),
+        pytest.param("distinct from pg_shadow values (1)", id="distinct-from"),
+    ],
+)
+def test_arg_min_is_refused_by_the_allow_list(name: str, arguments: str) -> None:
+    sql = f"select {name}({arguments}) from marts.mart_threat_tags"
+    assert _reason(sql) == "function not allowed: ArgMin"
 
 
 # --- rules 4-6: functions, casts, strings ---------------------------------------
@@ -395,6 +1093,99 @@ def test_side_effect_function_is_refused(call: str, name: str) -> None:
 )
 def test_schema_qualified_function_is_refused(sql: str) -> None:
     assert _reason(sql) == "schema-qualified function calls are not allowed"
+
+
+@pytest.mark.parametrize(
+    ("sql", "name"),
+    [
+        pytest.param("select tag, user from marts.mart_threat_tags", "user", id="user"),
+        pytest.param("select current_role", "current_role", id="current_role"),
+        # A function from Postgres 16 on.
+        pytest.param("select system_user", "system_user", id="system_user"),
+        pytest.param("select USER", "user", id="upper-case"),
+        pytest.param("select 1 where user = 'a'", "user", id="in-where"),
+        # The label is a name; ORDER BY's user is the function, not the label.
+        pytest.param(
+            "select tag as user from marts.mart_threat_tags order by user",
+            "user",
+            id="order-by-a-label",
+        ),
+        pytest.param(
+            "select count(*) over (partition by current_role) from marts.mart_threat_tags",
+            "current_role",
+            id="in-a-window",
+        ),
+        pytest.param(
+            "with c as (select (select array[user]) as a) select a from c", "user", id="nested"
+        ),
+        pytest.param("select user::text", "user", id="before-a-cast"),
+        pytest.param("select coalesce(all user)", "user", id="after-an-all-sqlglot-drops"),
+        # Postgres's error names the role: unit "analyst_login" not recognized.
+        pytest.param("select date_part(user, now())", "user", id="as-a-date_part-unit"),
+        # sqlglot writes this one as the string 'USER'.
+        pytest.param("select date_trunc(user, now())", "user", id="as-a-date_trunc-unit"),
+        # The row cap replaces this count.
+        pytest.param(
+            "select tag from marts.mart_threat_tags limit length(user)",
+            "user",
+            id="in-a-replaced-limit",
+        ),
+        # An unquoted name in FROM is the function too, not the CTE.
+        pytest.param('with "user" as (select 1) select * from user', "user", id="in-from"),
+        pytest.param(
+            'with "current_user" as (select 1) select * from current_user',
+            "current_user",
+            id="current_user-in-from",
+        ),
+        pytest.param(
+            'with "session_user" as (select 1) select * from session_user',
+            "session_user",
+            id="session_user-in-from",
+        ),
+    ],
+)
+def test_login_role_name_is_refused(sql: str, name: str) -> None:
+    assert _reason(sql) == f"function not allowed: {name}"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        pytest.param('select 1 as "user"', 'SELECT 1 AS "user"', id="quoted-label"),
+        pytest.param(
+            'select "user" from (select 1 as "user") t',
+            'SELECT "user" FROM (SELECT 1 AS "user") AS t',
+            id="quoted-column",
+        ),
+        pytest.param(
+            'select t.user, t.current_role, t.system_user from (select 1 as "user") t',
+            'SELECT t.user, t.current_role, t.system_user FROM (SELECT 1 AS "user") AS t',
+            id="qualified-columns",
+        ),
+        pytest.param(
+            'with "user" as (select 1 as a) select a from "user"',
+            'WITH "user" AS (SELECT 1 AS a) SELECT a FROM "user"',
+            id="quoted-cte",
+        ),
+        pytest.param(
+            "select 1 as user, 2 as current_user",
+            "SELECT 1 AS user, 2 AS current_user",
+            id="labels",
+        ),
+        pytest.param("select 1 user", "SELECT 1 AS user", id="label-without-as"),
+        pytest.param(
+            "select 'user', $$user$$ /* user */", "SELECT 'user', 'user'", id="string-and-comment"
+        ),
+        # Postgres folds only ASCII letters, so a long s makes another name.
+        pytest.param(
+            'select u\u017fer from (select 1 as "u\u017fer") t',
+            'SELECT u\u017fer FROM (SELECT 1 AS "u\u017fer") AS t',
+            id="long-s",
+        ),
+    ],
+)
+def test_login_role_word_that_is_a_name_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == f"{rendering} {_CAPPED}"
 
 
 def test_function_in_from_is_refused_with_a_function_reason() -> None:
@@ -1436,6 +2227,11 @@ def test_comma_after_a_limit_count_is_refused(sql: str) -> None:
             id="after-a-scalar-subquery",
         ),
         pytest.param(
+            "select (select 1 limit array[1 as][1]), 2",
+            f"SELECT (SELECT 1 LIMIT (ARRAY[1])[1]), 2 {_CAPPED}",
+            id="after-a-scalar-subquery-with-a-dangling-as",
+        ),
+        pytest.param(
             "select * from (select tag from marts.mart_threat_tags limit 1) a, "
             "marts.mart_top_pulses p",
             "SELECT * FROM (SELECT tag FROM marts.mart_threat_tags LIMIT 1) AS a, "
@@ -1446,6 +2242,140 @@ def test_comma_after_a_limit_count_is_refused(sql: str) -> None:
 )
 def test_comma_after_a_closed_limit_is_accepted(sql: str, rendering: str) -> None:
     assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # In array(...) sqlglot drops the comma and what follows it.
+        pytest.param(
+            "select array(select 1 offset 1, information_schema.tables) from marts.mart_threat_tags",
+            id="offset-in-array",
+        ),
+        pytest.param(
+            "select array(select 1 offset 1, (select 1 from pg_shadow) fetch first 1 rows only)",
+            id="offset-and-fetch-in-array",
+        ),
+        pytest.param(
+            "select array(select 1 fetch first 1 rows only, pg_shadow)", id="fetch-in-array"
+        ),
+        pytest.param(
+            "select array(table marts.mart_threat_tags offset 1 rows, pg_shadow)",
+            id="offset-rows-after-table-in-array",
+        ),
+        pytest.param(
+            "select array(select 1 offset coalesce(1, 2), 3)", id="after-a-call-in-the-count"
+        ),
+        pytest.param(
+            "select array(select 1 offset array[1 as][1], 2)", id="after-a-dangling-as-in-the-count"
+        ),
+        # sqlglot reads the quoted name, and an ALL before the query, as the same array.
+        pytest.param('select "array"(select 1 offset 1, pg_shadow)', id="in-a-quoted-array"),
+        pytest.param("select array(all select 1 offset 1, pg_shadow)", id="after-all-in-array"),
+        pytest.param("SELECT ARRAY(SELECT 1 OFFSET 1, pg_shadow)", id="in-an-upper-case-array"),
+        # COUNT(*)'s own parentheses close before the count.
+        pytest.param(
+            "select array(select count(*) from marts.mart_threat_tags offset 1, pg_shadow)",
+            id="after-a-call-before-the-count",
+        ),
+        # In in (...) it keeps the comma, which Postgres rejects.
+        pytest.param("select 1 where 1 in (select 1 offset 1, 2)", id="offset-in-in"),
+        pytest.param(
+            "select 1 where 1 not in (select 1 offset 1, pg_shadow)", id="offset-in-not-in"
+        ),
+        pytest.param("select 1 where 1 in (select 1 fetch first 1 rows only, 2)", id="fetch-in-in"),
+        pytest.param(
+            "with c as (select 1 where 1 in (select 1 offset 1, 2)) select * from c",
+            id="offset-in-in-in-a-cte",
+        ),
+    ],
+)
+def test_comma_after_an_offset_or_fetch_count_in_array_or_in_is_refused(sql: str) -> None:
+    assert _reason(sql) == "comma after an OFFSET or FETCH count"
+
+
+@pytest.mark.parametrize(
+    ("sql", "rendering"),
+    [
+        # At a query's own level sqlglot reads the comma as a join.
+        pytest.param(
+            "select 1 offset 1, marts.mart_threat_tags",
+            f"SELECT 1, marts.mart_threat_tags {_CAPPED} OFFSET 1",
+            id="own-level-offset",
+        ),
+        pytest.param(
+            "select 1 fetch first 1 rows only, marts.mart_threat_tags",
+            "SELECT 1, marts.mart_threat_tags FETCH FIRST 1 ROWS ONLY",
+            id="own-level-fetch",
+        ),
+        pytest.param(
+            "select array(select 1 from (select 1 offset 1, marts.mart_threat_tags) s)",
+            "SELECT ARRAY(SELECT 1 FROM (SELECT 1, marts.mart_threat_tags OFFSET 1) AS s) "
+            f"{_CAPPED}",
+            id="own-level-of-a-subquery-in-array",
+        ),
+        # A comma inside the count, or after the parenthesis that holds it, isn't the count's.
+        pytest.param(
+            "select array(select 1 offset coalesce(0, 1)), 2",
+            f"SELECT ARRAY(SELECT 1 OFFSET COALESCE(0, 1)), 2 {_CAPPED}",
+            id="in-the-count-and-after-array",
+        ),
+        pytest.param(
+            "select 1 where 1 in ((select 1 offset 0), 2)",
+            f"SELECT 1 WHERE 1 IN ((SELECT 1 OFFSET 0), 2) {_CAPPED}",
+            id="after-a-scalar-subquery-in-in",
+        ),
+        pytest.param(
+            'select 1 in (select t.offset from (select 1 as "offset", 2 as fetch) t), 2',
+            'SELECT 1 IN (SELECT t.offset FROM (SELECT 1 AS "offset", 2 AS fetch) AS t), 2 '
+            f"{_CAPPED}",
+            id="offset-and-fetch-as-names",
+        ),
+    ],
+)
+def test_comma_that_follows_no_count_in_array_or_in_is_accepted(sql: str, rendering: str) -> None:
+    assert _accepted(sql).sql == rendering
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot writes an array that starts with a query as ARRAY(query): {1}, not {1,2}.
+        pytest.param("select array[(select 1), 2]", id="more-elements"),
+        pytest.param("select array[(select 1), (select 2)]", id="two-queries"),
+        # And {} for {NULL}, or every row where Postgres takes one.
+        pytest.param(
+            "select array[(select tag from marts.mart_threat_tags where false)]", id="one-element"
+        ),
+        pytest.param("select array[[(select 1), 2]]", id="nested-brackets"),
+        pytest.param("select array[(select 1 union select 2)]", id="a-union"),
+        pytest.param("select 1 offset (array[(select 1), 2])[1]", id="in-an-offset"),
+        # After array(query) Postgres takes nothing; sqlglot drops it.
+        pytest.param("select array(select 1 where true, pg_shadow)", id="after-where"),
+        pytest.param(
+            "select array(select 1 union select 2 where true, pg_shadow)", id="after-a-union"
+        ),
+        pytest.param("select array((select 1), pg_shadow)", id="after-a-parenthesis"),
+        pytest.param('select "array"((select 1), 2)', id="in-a-quoted-array"),
+    ],
+)
+def test_array_that_starts_with_a_query_is_refused(sql: str) -> None:
+    assert _reason(sql) == "rendering changes an array that starts with a query"
+
+
+@pytest.mark.parametrize(
+    ("array", "rendering"),
+    [
+        pytest.param("array(select 1)", "ARRAY(SELECT 1)", id="array-of-a-query"),
+        pytest.param("array((select 1))", "ARRAY((SELECT 1))", id="array-of-a-wrapped-query"),
+        pytest.param("array[1, (select 1)]", "ARRAY[1, (SELECT 1)]", id="query-after-a-value"),
+        pytest.param(
+            "array[(select 1)::int, 2]", "ARRAY[CAST((SELECT 1) AS INT), 2]", id="cast-query"
+        ),
+    ],
+)
+def test_array_the_rendering_keeps_is_accepted(array: str, rendering: str) -> None:
+    assert _accepted(f"select {array}").sql == f"SELECT {rendering} {_CAPPED}"
 
 
 @pytest.mark.parametrize(
@@ -1541,6 +2471,35 @@ def test_quoted_or_parenthesized_integer_modifier_is_accepted(modifier: str) -> 
     # Postgres reads each as the integer.
     assert _accepted(f"select 1::numeric({modifier})").sql == (
         f"SELECT CAST(1 AS DECIMAL({modifier})) {_CAPPED}"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Postgres reads the value under the empty key; sqlglot drops the operator.
+        pytest.param("""select '{"":1}'::jsonb -> ''""", id="arrow"),
+        pytest.param("""select '{"":1}'::jsonb ->> ''""", id="double-arrow"),
+        pytest.param("""select '{"":1}'::json ->> ''""", id="json"),
+        pytest.param("select tlp_distribution -> '' from marts.mart_data_quality", id="column"),
+        pytest.param("""select '{"a":{"":1}}'::jsonb -> 'a' ->> ''""", id="after-a-key"),
+        pytest.param("""select '{"":{"a":1}}'::jsonb -> '' ->> 'a'""", id="before-a-key"),
+        # The same arrows, as functions: the path loses its empty key.
+        pytest.param(
+            """select json_extract_path('{"a":{"":1}}'::json, 'a', '')""", id="json_extract_path"
+        ),
+    ],
+)
+def test_empty_json_key_that_the_rendering_drops_is_refused(sql: str) -> None:
+    assert _reason(sql) == "rendering drops an empty JSON key"
+
+
+@pytest.mark.parametrize("key", ["'a'", "' '", "0", "('')", "''::text"])
+def test_json_key_that_the_rendering_keeps_is_accepted(key: str) -> None:
+    rendering = _accepted(f"select tlp_distribution -> {key} from marts.mart_data_quality").sql
+    written = "CAST('' AS TEXT)" if key == "''::text" else key
+    assert (
+        rendering == f"SELECT tlp_distribution -> {written} FROM marts.mart_data_quality {_CAPPED}"
     )
 
 

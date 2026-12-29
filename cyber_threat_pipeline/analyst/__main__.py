@@ -2,8 +2,9 @@
 
 - ``ask "<question>"`` (``make ask Q="..."``): one question goes to Grok
   (``ANALYST_GROK_MODEL``, at temperature 0) for one SQL query; the guard checks
-  it; the runner executes the guard's rendering through ``ANALYST_DATABASE_URL``
-  (never ``NEON_DATABASE_URL``); then Grok explains the rows. The SQL call ends
+  it; the runner has Postgres plan the guard's rendering, checks the plan, and
+  executes the rendering, through ``ANALYST_DATABASE_URL`` (never
+  ``NEON_DATABASE_URL``); then Grok explains the rows. The SQL call ends
   before the query's transaction opens, and the explanation call starts after
   its rollback. It prints the SQL, up to 20 rows with the row count, and the
   explanation, then each call's stop reason, tokens and dollars, and the total.
@@ -278,6 +279,10 @@ def _answer(question: str, conn: Any, complete: Callable[[str], Completion]) -> 
     print(f"SQL:\n{_esc(checked.sql)}\n")
     try:
         result = runner.run(conn, checked.sql)
+    except runner.PlanRefused as refused:
+        print(f"Refused: {_esc(str(refused))}")
+        print(f"The model's SQL:\n{_esc(reply)}")
+        return _done(1, calls)
     except runner.QueryFailed as error:
         if error.timed_out:
             print(f"Query error: cancelled after {runner.STATEMENT_TIMEOUT}")
