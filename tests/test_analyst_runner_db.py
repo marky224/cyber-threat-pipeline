@@ -680,6 +680,28 @@ _CAST = "'pg_class'::text::regclass::text"
             "preceding) from marts.mart_threat_tags",
             id="window-frame",
         ),
+        # Postgres moves the call from where it is written to a place EXPLAIN doesn't print.
+        pytest.param(
+            "select v.x from (select current_setting('port') as s) m "
+            "cross join lateral (values (m.s), ('b')) v(x)",
+            id="a-subquery-s-column-in-values",
+        ),
+        pytest.param(
+            "with c as (select current_setting('port') as s) "
+            "select (select 1 limit length(c.s)) from c",
+            id="a-cte-s-column-in-a-limit",
+        ),
+        pytest.param(
+            "select 1 from (select tag, 1 from marts.mart_threat_tags "
+            "union all select current_setting('port'), 2) a(c, n) where a.n = 3 "
+            "or exists(select 1 from marts.mart_threat_tags u where u.tag < a.c)",
+            id="a-later-arm-of-a-union-all",
+        ),
+        pytest.param(
+            "select (select 1 from generate_series(1, 2) a join generate_series(1, 2) b on false "
+            "where a > max(t.g + length(current_setting('port')))) from generate_series(7, 7) t(g)",
+            id="an-outer-aggregate-in-a-part-left-out",
+        ),
         pytest.param("select tag ^@ 'a' from marts.mart_threat_tags", id="operator"),
         pytest.param(
             "select textanycat(tag, 1) from marts.mart_threat_tags",
@@ -695,6 +717,20 @@ def test_what_a_plan_does_not_show_is_left_to_the_guard(
     for text in (sql, sql.replace(_CALL, _CAST)):
         assert isinstance(guard.check(text), guard.Refusal)
         runner.run(login, text)
+
+
+def test_an_outer_aggregate_in_a_part_left_out_of_the_plan_runs(
+    login: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    sql = (
+        "select (select 1 from generate_series(1, 2) a join generate_series(1, 2) b on false "
+        "where a > max(pg_advisory_lock(t.g)::text)::int) from generate_series(7, 7) t(g)"
+    )
+    plan = str(login.execute(f"explain (verbose, format json) {sql}").fetchone())
+    assert "pg_advisory_lock" not in plan
+    runner.run(login, sql)
+    # The lock is the session's, so it outlives the rollback: the call ran.
+    assert login.execute("select pg_advisory_unlock(7)").fetchone() == (True,)
 
 
 @pytest.mark.usefixtures("mart")
@@ -747,6 +783,22 @@ def test_a_comparison_with_a_subquery_shows_only_from_postgres_17_on(
     [
         pytest.param("select 1 limit (select count(*) from pg_roles)", id="limit"),
         pytest.param("select 1 offset (select count(*) from pg_roles)", id="offset"),
+        pytest.param(
+            "select v.x from (select (select count(*) from pg_roles) as s) m "
+            "cross join lateral (values (m.s), (2)) v(x)",
+            id="a-subquery-s-column-in-values",
+        ),
+        pytest.param(
+            "select 1 from (select pulse_count, 1 from marts.mart_threat_tags "
+            "union all select (select count(*) from pg_roles), 2) a(c, n) where a.n = 3 "
+            "or exists(select 1 from marts.mart_threat_tags u where u.pulse_count < a.c)",
+            id="a-later-arm-of-a-union-all",
+        ),
+        pytest.param(
+            "select (select 1 from generate_series(1, 2) a join generate_series(1, 2) b on false "
+            "where a > max(t.g + (select count(*) from pg_roles))) from generate_series(7, 7) t(g)",
+            id="an-outer-aggregate-in-a-part-left-out",
+        ),
         pytest.param(
             "values ((select count(*) from pg_roles), random())", id="one-row-values-volatile"
         ),

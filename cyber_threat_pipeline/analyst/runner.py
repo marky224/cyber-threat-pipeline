@@ -24,13 +24,13 @@ Postgres's own names for what the guard allows. The guard reads a query as
 sqlglot does; the plan is how Postgres reads it. EXPLAIN doesn't run the query,
 though Postgres may work out a function of constants as it plans.
 
-A plan doesn't show everything. A call the guard misses can stand in a place the
-plan hides, and then it runs: there the plan check is no second wall, and the guard
-alone decides. The places known so far:
+A plan doesn't show every call. EXPLAIN leaves some parts of a query out, and
+Postgres can move a call into one of them from another part. A call the guard misses
+runs unseen there: for it the plan check is no second wall, and the guard alone
+decides. The ways known so far, with no claim that there are no others:
 
-- a function Postgres works out while planning: an immutable one of constants,
-  which by Postgres's definition reads no table;
-- an operator, or a function Postgres rewrites as one;
+- a function or a cast Postgres works out while planning: an immutable one of
+  constants, which by Postgres's definition reads no table;
 - a function or a cast in a LIMIT or OFFSET count, in a window frame's bounds, or
   in a VALUES list of several rows, or of one row with a volatile function in it
   (``values (pg_advisory_lock(7)::text)``);
@@ -38,12 +38,23 @@ alone decides. The places known so far:
   left of IN, or of an operator with ANY or ALL; in a row compared with a subquery
   that uses the outer query's columns; or compared with ``=`` inside an EXISTS that
   uses them. EXPLAIN there can print only ``(SubPlan 1)``. Production runs 17; CI
-  and ``make analyst-check`` run 15.
+  and ``make analyst-check`` run 15;
+- a function or a cast in a column of a subquery or a CTE, when one of the places
+  above reads the column (``select v.x from (select current_setting('port') as s) m
+  cross join lateral (values (m.s), ('b')) v(x)``);
+- a function or a cast in a later arm of a UNION ALL, when a subquery reads its
+  column: EXPLAIN can print that subquery once, with the first arm's value;
+- a function or a cast in an aggregate of the outer query, when the aggregate stands
+  in a part of a subquery that Postgres leaves out.
 
-A table a subquery reads in one of the last two does show.
+In every way tried, a table that a subquery reads there does show.
+
+The check doesn't look at operators, which a plan does show, so it doesn't see a
+function that Postgres writes as one: ``textanycat(tag, 1)`` shows as ``||``.
 
 Nor does a plan show what Postgres leaves out because no result needs it, such as
-a CTE nothing reads. That part doesn't run.
+a CTE nothing reads. That part doesn't run, except that an aggregate of the outer
+query in it can.
 
 ``transaction`` is the same transaction for several reads in one snapshot: the
 eval runs a question's gold query, then the model's, in one ``REPEATABLE READ``
