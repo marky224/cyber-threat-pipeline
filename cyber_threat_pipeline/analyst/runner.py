@@ -21,40 +21,28 @@ Before a rendering runs, ``_check_plan`` has Postgres plan it, with ``EXPLAIN
 raises ``PlanRefused`` if the plan shows a table that isn't one of the 11 marts, or
 a function, a cast or a piece of syntax that isn't on the lists below:
 Postgres's own names for what the guard allows. The guard reads a query as
-sqlglot does; the plan is how Postgres reads it. EXPLAIN doesn't run the query,
-though Postgres may work out a function of constants as it plans.
+sqlglot does; the plan is how Postgres reads it. EXPLAIN plans the query and doesn't
+run it.
 
-A plan doesn't show every call. EXPLAIN leaves some parts of a query out, and
-Postgres can move a call into one of them from another part. A call the guard misses
-runs unseen there: for it the plan check is no second wall, and the guard alone
-decides. The ways known so far, with no claim that there are no others:
+The plan check is a backstop, not a second wall for every call. A call the guard
+misses can still run: EXPLAIN doesn't print every part of a query, Postgres can move a
+call into a part it doesn't print, and it runs some calls while it plans, before there
+is a plan to check. It is the guard that has to refuse such a call; the role and the
+READ ONLY transaction still limit what it can do. These are examples, not a full list;
+``tests/test_analyst_runner_db.py`` pins them and more:
 
-- a function or a cast Postgres works out while planning: an immutable one of
-  constants, which by Postgres's definition reads no table;
-- a function or a cast in a LIMIT or OFFSET count, in a window frame's bounds, or
-  in a VALUES list of several rows, or of one row with a volatile function in it
-  (``values (pg_advisory_lock(7)::text)``);
-- before Postgres 17, also a function or a cast compared with a subquery: on the
-  left of IN, or of an operator with ANY or ALL; in a row compared with a subquery
-  that uses the outer query's columns; or compared with ``=`` inside an EXISTS that
-  uses them. EXPLAIN there can print only ``(SubPlan 1)``. Production runs 17; CI
-  and ``make analyst-check`` run 15;
-- a function or a cast in a column of a subquery or a CTE, when one of the places
-  above reads the column (``select v.x from (select current_setting('port') as s) m
-  cross join lateral (values (m.s), ('b')) v(x)``);
-- a function or a cast in a later arm of a UNION ALL, when a subquery reads its
-  column: EXPLAIN can print that subquery once, with the first arm's value;
-- a function or a cast in an aggregate of the outer query, when the aggregate stands
-  in a part of a subquery that Postgres leaves out.
-
-In every way tried, a table that a subquery reads there does show.
-
-The check doesn't look at operators, which a plan does show, so it doesn't see a
-function that Postgres writes as one: ``textanycat(tag, 1)`` shows as ``||``.
-
-Nor does a plan show what Postgres leaves out because no result needs it, such as
-a CTE nothing reads. That part doesn't run, except that an aggregate of the outer
-query in it can.
+- ``select 1 limit length(current_setting('port'))``: a plan doesn't print the count;
+- ``select v.x from (select current_setting('port') as s) m cross join lateral (values
+  (m.s), ('b')) v(x)``: Postgres moves the call into the VALUES list, which a plan
+  doesn't print;
+- ``select current_setting('port') in (select tag from marts.mart_threat_tags)``:
+  before Postgres 17 a plan doesn't print the call. Production runs 17; CI and ``make
+  analyst-check`` run 15;
+- ``select 1 from marts.mart_threat_tags where pulse_count >
+  length(table_to_xml('marts.mart_threat_tags', true, false, '')::text)``: the check
+  refuses it, but Postgres has already read the table to plan the query;
+- ``select textanycat(tag, 1) from marts.mart_threat_tags``: a plan prints the call as
+  the operator ``||``, and the check doesn't look at operators.
 
 ``transaction`` is the same transaction for several reads in one snapshot: the
 eval runs a question's gold query, then the model's, in one ``REPEATABLE READ``

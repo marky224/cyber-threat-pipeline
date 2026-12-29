@@ -666,8 +666,9 @@ _CAST = "'pg_class'::text::regclass::text"
 @pytest.mark.parametrize(
     "sql",
     [
-        # The guard refuses each of these; a plan doesn't show the call (runner.py's docstring).
+        # The guard refuses each of these; the plan check doesn't (runner.py's docstring).
         pytest.param("select initcap('a')", id="immutable-function-of-constants"),
+        pytest.param("select 'pg_authid'::regclass::oid::bigint", id="cast-of-a-literal"),
         pytest.param("select 1 limit length(current_setting('port'))", id="limit"),
         pytest.param("select 1 offset length(current_setting('port'))", id="offset"),
         pytest.param("select * from (values (current_setting('port')), ('b')) v", id="values"),
@@ -702,6 +703,18 @@ _CAST = "'pg_class'::text::regclass::text"
             "where a > max(t.g + length(current_setting('port')))) from generate_series(7, 7) t(g)",
             id="an-outer-aggregate-in-a-part-left-out",
         ),
+        pytest.param(
+            "select (select 1 from generate_series(1, 2) a join generate_series(1, 2) b on false "
+            "where a > length(m.s)) from marts.mart_threat_tags t "
+            "left join lateral (select current_setting('port') || t.tag as s) m on true",
+            id="a-column-only-a-part-left-out-reads",
+        ),
+        pytest.param(
+            "select 1 from generate_series(1, 2) a join generate_series(1, 2) b on false "
+            "where a > length(table_to_xml('marts.mart_threat_tags', true, false, '')::text)",
+            id="a-table-read-while-planning-a-part-left-out",
+        ),
+        # A plan prints these two as operators, which the check doesn't look at.
         pytest.param("select tag ^@ 'a' from marts.mart_threat_tags", id="operator"),
         pytest.param(
             "select textanycat(tag, 1) from marts.mart_threat_tags",
@@ -711,7 +724,7 @@ _CAST = "'pg_class'::text::regclass::text"
         pytest.param("with c as (select pg_sleep(60)) select 1", id="unread-cte"),
     ],
 )
-def test_what_a_plan_does_not_show_is_left_to_the_guard(
+def test_what_the_plan_check_misses_is_left_to_the_guard(
     login: psycopg.Connection[tuple[Any, ...]], sql: str
 ) -> None:
     for text in (sql, sql.replace(_CALL, _CAST)):
@@ -731,6 +744,20 @@ def test_an_outer_aggregate_in_a_part_left_out_of_the_plan_runs(
     runner.run(login, sql)
     # The lock is the session's, so it outlives the rollback: the call ran.
     assert login.execute("select pg_advisory_unlock(7)").fetchone() == (True,)
+
+
+@pytest.mark.usefixtures("mart")
+def test_postgres_can_read_a_table_before_there_is_a_plan_to_check(
+    login: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    read = "table_to_xml('marts.mart_threat_tags', true, false, '')::text"
+    sql = f"select 1 from marts.mart_threat_tags where pulse_count > length({read})"
+    assert isinstance(guard.check(sql), guard.Refusal)
+    with pytest.raises(runner.PlanRefused, match=r"^plan: function not allowed: table_to_xml$"):
+        runner.run(login, sql)
+    # EXPLAIN alone fails on the text it read, so the call ran before the check could refuse it.
+    with pytest.raises(psycopg.errors.InvalidTextRepresentation, match="<mart_threat_tags xmlns"):
+        login.execute(f"explain {sql.replace(f'length({read})', f'({read})::int')}")
 
 
 @pytest.mark.usefixtures("mart")

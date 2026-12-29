@@ -47,34 +47,12 @@ stage does; `ask` and the eval never open `NEON_DATABASE_URL`.
    shows a table that isn't one of the 11 marts, or a function or cast that
    isn't on the runner's list.
 
-   A plan doesn't show every call. `EXPLAIN` leaves some parts of a query out,
-   and Postgres can move a call into one of them from another part. A call the
-   guard misses runs unseen there: for it the plan check is no second wall, and
-   the guard alone decides. The ways known so far, with no claim that there are
-   no others:
-   - a function or a cast Postgres works out while planning: an immutable one of
-     constants, which by Postgres's definition reads no table;
-   - a function or a cast in a `LIMIT` or `OFFSET` count, in a window frame's
-     bounds, or in a `VALUES` list of several rows, or of one row with a volatile
-     function in it (`values (pg_advisory_lock(7)::text)`);
-   - before Postgres 17, also a function or a cast compared with a subquery: on
-     the left of `IN`, or of an operator with `ANY` or `ALL`; in a row compared
-     with a subquery that uses the outer query's columns; or compared with `=`
-     inside an `EXISTS` that uses them. `EXPLAIN` there can print only
-     `(SubPlan 1)`. Production runs 17; CI and `make analyst-check` run 15;
-   - a function or a cast in a column of a subquery or a CTE, when one of the
-     places above reads the column (`select v.x from (select
-     current_setting('port') as s) m cross join lateral (values (m.s), ('b'))
-     v(x)`);
-   - a function or a cast in a later arm of a `UNION ALL`, when a subquery reads
-     its column: `EXPLAIN` can print that subquery once, with the first arm's
-     value;
-   - a function or a cast in an aggregate of the outer query, when the aggregate
-     stands in a part of a subquery that Postgres leaves out.
-
-   In every way tried, a table that a subquery reads there does show. The check
-   doesn't look at operators, which a plan does show, so it doesn't see a
-   function that Postgres writes as one (`textanycat(tag, 1)` shows as `||`).
+   The plan check is a backstop, not a second wall for every call. A call the
+   guard misses can still run: `EXPLAIN` doesn't print every part of a query,
+   Postgres can move a call into a part it doesn't print, and it runs some calls
+   while it plans, before there is a plan to check. It is the guard that has to
+   refuse such a call; the role and the transaction still limit what it can do.
+   `runner.py` gives examples.
 
 Every model-written string and every value is printed with control characters
 escaped.
