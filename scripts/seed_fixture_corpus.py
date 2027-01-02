@@ -38,6 +38,12 @@ from cyber_threat_pipeline.ingestion.load import load
 
 logger = logging.getLogger(__name__)
 
+# When every synthetic pulse and indicator was created: 60 days ago. Counted back
+# from today because the site's monthly trend chart reads only the last 12
+# calendar months. A fixed date ages out of it, the chart's file is then empty,
+# and the Evidence build fails.
+_CREATED = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=60)
+
 
 def _pulse(
     pulse_id: str,
@@ -51,7 +57,6 @@ def _pulse(
     modified: datetime | None = None,
     indicators: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    created = datetime(2026, 1, 1, tzinfo=UTC)
     return {
         "id": pulse_id,
         "name": name,
@@ -63,8 +68,8 @@ def _pulse(
         "industries": industries or [],
         "tlp": tlp,
         "tags": tags or [],
-        "created": created,
-        "modified": modified or created,
+        "created": _CREATED,
+        "modified": modified or _CREATED,
         "references": [],
         "targeted_countries": countries or [],
         "indicators": indicators or [],
@@ -86,7 +91,7 @@ def _indicator(
         "title": "",
         "description": "",
         "access_reason": "",
-        "created": datetime(2026, 1, 1, tzinfo=UTC),
+        "created": _CREATED,
         "is_active": is_active,
         "access_type": "public",
         "content": "",
